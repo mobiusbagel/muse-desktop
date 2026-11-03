@@ -43,11 +43,18 @@ on your PC, and a plain-language audit log of everything that happened.
   `shell.run`, `screen.capture` (a PNG screenshot of one display,
   downscaled to at most 2560 px wide by default), and `screen.list`
   (the connected displays — size, DPI scale factor and primary flag,
-  indexed to match `screen.capture`'s `displayIndex`). Filesystem tools are
+  indexed to match `screen.capture`'s `displayIndex`), and the
+  `chrome.*` family (0.7.0): launch / status / close, tabs, navigate,
+  snapshot, click / press / type, and eval for a **dedicated Chrome
+  profile** driven over the DevTools Protocol — its debug port binds
+  loopback only, and the profile is separate from your everyday
+  Chrome. Filesystem tools are
   scoped to the assistant folder (plus folders you explicitly approve);
   every capability defaults to "ask" in `permissions.json`, and
   `shell.run` can never be set to always-allow — its prompt shows the
-  exact command, every time. (`screen.capture` is a standard
+  exact command, every time; `chrome.eval` follows the same rule for
+  page scripts (an exact remembered script may run silently, nothing
+  broader). (`screen.capture` is a standard
   capability: its prompt shows a one-line summary and offers
   always-allow.)
 - **Bridge Activity:** a window (opened from the taskbar Jump List)

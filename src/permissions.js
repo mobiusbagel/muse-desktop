@@ -25,6 +25,15 @@ const DEFAULT_POLICY = {
     'process.kill': 'ask',
     'shell.run': 'ask',
     'screen.capture': 'ask',
+    // Chrome control family (0.7.0). chrome.eval sits in
+    // NEVER_ALLOW_CAPABILITIES below, with shell.run.
+    'chrome.launch': 'ask',
+    'chrome.tabs': 'ask',
+    'chrome.navigate': 'ask',
+    'chrome.snapshot': 'ask',
+    'chrome.act': 'ask',
+    'chrome.type': 'ask',
+    'chrome.eval': 'ask',
   },
   approvedFolders: [],
   // Exact shell command strings the user chose to remember (0.6.1).
@@ -32,6 +41,10 @@ const DEFAULT_POLICY = {
   // way a command runs without a prompt, and only when the incoming
   // command is byte-identical to an entry.
   shellAllowlist: [],
+  // Same idea for chrome.eval (0.7.0): exact page-script expressions
+  // the user chose to remember. chrome.eval has NO capability-level
+  // "allow" either — this list is the only silent path, byte-exact.
+  chromeEvalAllowlist: [],
 };
 
 // Capabilities that can NEVER run on a stored capability-level "allow"
@@ -44,7 +57,7 @@ const DEFAULT_POLICY = {
 // added in 0.6.1, is per-command: an exact command string the user
 // explicitly remembered (shellAllowlist) runs without a prompt. That is
 // a list of individual commands, not a capability grant.
-const NEVER_ALLOW_CAPABILITIES = new Set(['shell.run']);
+const NEVER_ALLOW_CAPABILITIES = new Set(['shell.run', 'chrome.eval']);
 
 // The mode a call actually runs under: a stored "allow" for a
 // never-allow capability is treated as "ask". Anything else passes
@@ -88,6 +101,16 @@ function isShellCommandAllowed(policy, command) {
   );
 }
 
+// Is this exact page-script expression on the remembered list?
+// Byte-identical, same rule as shell commands.
+function isChromeEvalAllowed(policy, expression) {
+  return (
+    typeof expression === 'string' &&
+    Array.isArray(policy && policy.chromeEvalAllowlist) &&
+    policy.chromeEvalAllowlist.includes(expression)
+  );
+}
+
 function policyFilePath(userDataPath) {
   return path.join(userDataPath, 'permissions.json');
 }
@@ -119,6 +142,9 @@ function loadPolicy(userDataPath) {
       shellAllowlist: Array.isArray(parsed.shellAllowlist)
         ? parsed.shellAllowlist.filter((entry) => typeof entry === 'string')
         : [],
+      chromeEvalAllowlist: Array.isArray(parsed.chromeEvalAllowlist)
+        ? parsed.chromeEvalAllowlist.filter((entry) => typeof entry === 'string')
+        : [],
     };
   } catch {
     return JSON.parse(JSON.stringify(DEFAULT_POLICY));
@@ -139,6 +165,7 @@ function setCapability(userDataPath, capability, value) {
   parsed.capabilities[capability] = value;
   if (!Array.isArray(parsed.approvedFolders)) parsed.approvedFolders = [];
   if (!Array.isArray(parsed.shellAllowlist)) parsed.shellAllowlist = [];
+  if (!Array.isArray(parsed.chromeEvalAllowlist)) parsed.chromeEvalAllowlist = [];
   fs.mkdirSync(userDataPath, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(parsed, null, 2) + '\n');
   console.log(`[permissions] capability ${capability} set to "${value}"`);
@@ -160,11 +187,35 @@ function addShellCommand(userDataPath, command) {
   parsed.capabilities = { ...DEFAULT_POLICY.capabilities, ...(parsed.capabilities || {}) };
   if (!Array.isArray(parsed.approvedFolders)) parsed.approvedFolders = [];
   if (!Array.isArray(parsed.shellAllowlist)) parsed.shellAllowlist = [];
+  if (!Array.isArray(parsed.chromeEvalAllowlist)) parsed.chromeEvalAllowlist = [];
   if (parsed.shellAllowlist.includes(command)) return;
   parsed.shellAllowlist.push(command);
   fs.mkdirSync(userDataPath, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(parsed, null, 2) + '\n');
   console.log('[permissions] shell command added to allowlist');
+}
+
+// Persist one remembered chrome.eval expression (used when the user
+// checks "remember" on a chrome.eval prompt and allows). Mirrors
+// addShellCommand: exact string, no duplicates, other fields kept.
+function addChromeEvalCommand(userDataPath, expression) {
+  if (typeof expression !== 'string' || expression === '') return;
+  const file = policyFilePath(userDataPath);
+  let parsed = {};
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    parsed = JSON.parse(JSON.stringify(DEFAULT_POLICY));
+  }
+  parsed.capabilities = { ...DEFAULT_POLICY.capabilities, ...(parsed.capabilities || {}) };
+  if (!Array.isArray(parsed.approvedFolders)) parsed.approvedFolders = [];
+  if (!Array.isArray(parsed.shellAllowlist)) parsed.shellAllowlist = [];
+  if (!Array.isArray(parsed.chromeEvalAllowlist)) parsed.chromeEvalAllowlist = [];
+  if (parsed.chromeEvalAllowlist.includes(expression)) return;
+  parsed.chromeEvalAllowlist.push(expression);
+  fs.mkdirSync(userDataPath, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(parsed, null, 2) + '\n');
+  console.log('[permissions] chrome.eval expression added to allowlist');
 }
 
 module.exports = {
@@ -173,6 +224,8 @@ module.exports = {
   setCapability,
   addShellCommand,
   isShellCommandAllowed,
+  addChromeEvalCommand,
+  isChromeEvalAllowed,
   policyFilePath,
   DEFAULT_POLICY,
   NEVER_ALLOW_CAPABILITIES,

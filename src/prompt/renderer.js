@@ -14,6 +14,13 @@ const CAPABILITY_LABELS = {
   'process.kill': 'End a process',
   'shell.run': 'Run a command',
   'screen.capture': 'Take a screenshot',
+  'chrome.launch': 'Control Chrome (dedicated profile)',
+  'chrome.tabs': 'Manage Chrome tabs',
+  'chrome.navigate': 'Navigate Chrome',
+  'chrome.snapshot': 'Read a page in Chrome',
+  'chrome.act': 'Click / press keys in Chrome',
+  'chrome.type': 'Type into Chrome',
+  'chrome.eval': 'Run a script in the page (Chrome)',
 };
 
 async function init() {
@@ -39,6 +46,14 @@ async function init() {
     // entry). Any different command prompts again.
     rememberLabel.textContent =
       'Remember this exact command — allow it without asking from now on (any different command still asks)';
+  }
+  if (request.capability === 'chrome.eval') {
+    // 0.7.0: chrome.eval is shell.run's twin — the detail IS the
+    // exact page script, and the checkbox remembers THIS EXACT
+    // SCRIPT ONLY (a chromeEvalAllowlist entry).
+    detailEl.classList.add('command');
+    rememberLabel.textContent =
+      'Remember this exact script — allow it without asking from now on (any different script still asks)';
   }
   document.getElementById('allow').addEventListener('click', () => {
     window.musePrompt.respond({ allowed: true, remember: rememberBox.checked });

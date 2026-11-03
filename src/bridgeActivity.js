@@ -83,6 +83,30 @@ function describeEntry(entry) {
     case 'screen.list':
       // The display count rides in the audit summary.
       return Number.isInteger(params.count) ? `List displays: ${params.count}` : 'List displays';
+    case 'chrome.launch':
+      return params.url ? `Chrome: launch at ${params.url}` : 'Chrome: launch';
+    case 'chrome.status':
+      return 'Chrome: status';
+    case 'chrome.close':
+      return 'Chrome: close';
+    case 'chrome.tabs':
+      if (params.action === 'open') return `Chrome: open tab ${params.url ?? ''}`;
+      if (params.action === 'activate') return 'Chrome: switch tab';
+      if (params.action === 'close') return 'Chrome: close tab';
+      return 'Chrome: list tabs';
+    case 'chrome.navigate':
+      return params.url ? `Chrome: go to ${params.url}` : `Chrome: ${params.action ?? 'navigate'}`;
+    case 'chrome.snapshot':
+      return 'Chrome: read page';
+    case 'chrome.click':
+      return `Chrome: click ${params.ref ?? ''}`;
+    case 'chrome.type':
+      // Chars only — the typed text never reaches the audit log.
+      return `Chrome: type ${params.chars ?? 0} chars into ${params.ref ?? ''}`;
+    case 'chrome.press':
+      return `Chrome: press ${params.key ?? ''}`;
+    case 'chrome.eval':
+      return `Chrome: run script: ${params.summary ?? ''}`;
     case null:
     case undefined:
       if (entry.event === 'tailnet_listener_bound') {

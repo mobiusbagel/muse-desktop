@@ -28,6 +28,19 @@
 // its audit summary carries the kind/count from the result. fs.list
 // entries carry createdAt / modifiedAt timestamps since 0.5.9.
 //
+// chrome.* (0.7.0) drives a dedicated Chrome profile over the
+// DevTools Protocol (see chromeControl.js). The family follows the
+// screen pattern: validation + descriptions live in the feature
+// module, the OS/CDP machinery is an injected dependency, and each
+// method maps to its own capability (chrome.status / chrome.close
+// share chrome.launch, the way screen.list shares screen.capture).
+// chrome.eval is the family's shell.run: arbitrary code in the page,
+// so its capability can never run on a stored "allow" — the single
+// exception is an exact expression the user remembered
+// (chromeEvalAllowlist in permissions.json), byte for byte, with a
+// stored "deny" still winning. chrome.type's audit summary carries
+// the target and character count only, never the typed text.
+//
 // One audit line is appended per call (see bridgeAudit.js).
 //
 // This module is deliberately Electron-free: the permission prompt and
@@ -43,6 +56,8 @@ const {
   setCapability,
   addShellCommand,
   isShellCommandAllowed,
+  addChromeEvalCommand,
+  isChromeEvalAllowed,
   NEVER_ALLOW_CAPABILITIES,
   effectivePolicyMode,
   sanitizePromptAnswer,
@@ -55,6 +70,27 @@ const {
   describeCaptureRequest,
   describeListRequest,
 } = require('./screenCapture');
+const {
+  ChromeControlError,
+  validateLaunchParams,
+  validateTabsParams,
+  validateNavigateParams,
+  validateSnapshotParams,
+  validateClickParams,
+  validateTypeParams,
+  validatePressParams,
+  validateEvalParams,
+  describeLaunchRequest,
+  describeStatusRequest,
+  describeCloseRequest,
+  describeTabsRequest,
+  describeNavigateRequest,
+  describeSnapshotRequest,
+  describeClickRequest,
+  describeTypeRequest,
+  describePressRequest,
+  describeEvalRequest,
+} = require('./chromeControl');
 
 const MAX_READ_BYTES = 1024 * 1024; // fs.read hard cap: 1 MB
 const BYTES_PER_GB = 1024 ** 3;
@@ -89,6 +125,19 @@ const METHOD_CAPABILITY = {
   // screen.list shares the capture capability by design (0.5.3): one
   // permissions.json key governs the whole screen family.
   'screen.list': 'screen.capture',
+  'chrome.launch': 'chrome.launch',
+  // status + close share the launch capability: one permissions.json
+  // key governs the controlled Chrome's lifecycle (the screen.list
+  // precedent).
+  'chrome.status': 'chrome.launch',
+  'chrome.close': 'chrome.launch',
+  'chrome.tabs': 'chrome.tabs',
+  'chrome.navigate': 'chrome.navigate',
+  'chrome.snapshot': 'chrome.snapshot',
+  'chrome.click': 'chrome.act',
+  'chrome.press': 'chrome.act',
+  'chrome.type': 'chrome.type',
+  'chrome.eval': 'chrome.eval',
 };
 
 const FS_METHODS = new Set(['fs.list', 'fs.read', 'fs.write', 'fs.mkdir', 'fs.delete', 'fs.move']);
@@ -437,6 +486,33 @@ function paramsSummary(method, params, result) {
       // The count from the result, on success only — the Activity
       // window renders "List displays: <count>" from it.
       return result && Number.isInteger(result.count) ? { count: result.count } : {};
+    case 'chrome.launch':
+      return { url: params && params.url };
+    case 'chrome.tabs':
+      return {
+        action: params && params.action,
+        ...(params && params.url ? { url: params.url } : {}),
+        ...(params && params.targetId ? { targetId: params.targetId } : {}),
+      };
+    case 'chrome.navigate':
+      return {
+        ...(params && params.url ? { url: params.url } : {}),
+        ...(params && params.action ? { action: params.action } : {}),
+      };
+    case 'chrome.click':
+      return { ref: params && (params.id || params.selector) };
+    case 'chrome.type':
+      // Target + character count — never the typed text itself.
+      return {
+        ref: params && (params.id || params.selector),
+        chars: params && typeof params.text === 'string' ? params.text.length : 0,
+      };
+    case 'chrome.press':
+      return { key: params && params.key };
+    case 'chrome.eval':
+      // The expression IS the action (the shell.run exception): the
+      // capped expression is the summary.
+      return { summary: capCommandForAudit(params && params.expression) };
     default:
       return {};
   }
@@ -467,6 +543,31 @@ function promptDetail(method, params, resolvedPath, canonicalNewTarget) {
       return describeCaptureRequest(params);
     case 'screen.list':
       return describeListRequest();
+    case 'chrome.launch':
+      return describeLaunchRequest(params);
+    case 'chrome.status':
+      return describeStatusRequest();
+    case 'chrome.close':
+      return describeCloseRequest();
+    case 'chrome.tabs':
+      return describeTabsRequest(params);
+    case 'chrome.navigate':
+      return describeNavigateRequest(params);
+    case 'chrome.snapshot':
+      return describeSnapshotRequest();
+    case 'chrome.click':
+      return describeClickRequest({ ref: { id: params && params.id, selector: params && params.selector } });
+    case 'chrome.type':
+      return describeTypeRequest({
+        ref: { id: params && params.id, selector: params && params.selector },
+        text: params && params.text,
+      });
+    case 'chrome.press':
+      return describePressRequest(params);
+    case 'chrome.eval':
+      // The prompt shows the EXACT expression, untruncated (the
+      // shell.run pattern).
+      return describeEvalRequest(params);
     default:
       return resolvedPath || String(params && params.path);
   }
@@ -490,6 +591,43 @@ function defaultListScreens() {
   );
 }
 
+// Default chrome control: none. Driving Chrome needs main.js's
+// transport wiring (spawn / http / WebSocket); a handler built
+// without one fails cleanly instead of pretending.
+const CHROME_METHOD_OPS = {
+  'chrome.launch': 'launch',
+  'chrome.status': 'status',
+  'chrome.close': 'close',
+  'chrome.tabs': 'tabs',
+  'chrome.navigate': 'navigate',
+  'chrome.snapshot': 'snapshot',
+  'chrome.click': 'click',
+  'chrome.type': 'type',
+  'chrome.press': 'press',
+  'chrome.eval': 'eval',
+};
+// Pre-gate validators per chrome method (status/close take no
+// meaningful params and have none). Validation runs BEFORE the
+// permission gate: the prompt displays the validated values, so an
+// invalid call must never reach it.
+const CHROME_VALIDATORS = {
+  'chrome.launch': validateLaunchParams,
+  'chrome.tabs': validateTabsParams,
+  'chrome.navigate': validateNavigateParams,
+  'chrome.snapshot': validateSnapshotParams,
+  'chrome.click': validateClickParams,
+  'chrome.type': validateTypeParams,
+  'chrome.press': validatePressParams,
+  'chrome.eval': validateEvalParams,
+};
+
+const defaultChromeControl = Object.fromEntries(
+  Object.values(CHROME_METHOD_OPS).map((op) => [
+    op,
+    () => Promise.reject(new RpcError('tool_failed', 'Chrome control is not available in this run.')),
+  ]),
+);
+
 function createRpcHandler(deps) {
   const {
     userDataPath,
@@ -503,6 +641,7 @@ function createRpcHandler(deps) {
     runShell = defaultRunShell,
     captureScreen = defaultCaptureScreen,
     listScreens = defaultListScreens,
+    chromeControl = defaultChromeControl,
   } = deps;
 
   function audit(method, params, decision, outcome, errorCode, result) {
@@ -699,6 +838,29 @@ function createRpcHandler(deps) {
           throw err;
         }
       }
+      case 'chrome.launch':
+      case 'chrome.status':
+      case 'chrome.close':
+      case 'chrome.tabs':
+      case 'chrome.navigate':
+      case 'chrome.snapshot':
+      case 'chrome.click':
+      case 'chrome.type':
+      case 'chrome.press':
+      case 'chrome.eval': {
+        // Validation + the CDP machinery live in chromeControl.js;
+        // its ChromeControlError codes map straight onto RpcError
+        // (the screen.capture pattern). Params are re-validated here
+        // so execute() is safe on its own.
+        try {
+          const validate = CHROME_VALIDATORS[method];
+          const cleanParams = validate ? validate(params) : {};
+          return await chromeControl[CHROME_METHOD_OPS[method]](cleanParams);
+        } catch (err) {
+          if (err instanceof ChromeControlError) throw new RpcError(err.code, err.message);
+          throw err;
+        }
+      }
       default:
         throw new RpcError('unknown_method', `Unknown method: ${method}`);
     }
@@ -738,6 +900,18 @@ function createRpcHandler(deps) {
           validateCaptureParams(params);
         } catch (err) {
           if (err instanceof ScreenCaptureError) throw new RpcError(err.code, err.message);
+          throw err;
+        }
+      }
+
+      // chrome.* validates BEFORE the gate for the same reason: the
+      // prompt displays the exact URL / element / text / expression,
+      // so an invalid call must never reach it.
+      if (CHROME_VALIDATORS[method]) {
+        try {
+          CHROME_VALIDATORS[method](params);
+        } catch (err) {
+          if (err instanceof ChromeControlError) throw new RpcError(err.code, err.message);
           throw err;
         }
       }
@@ -792,6 +966,17 @@ function createRpcHandler(deps) {
         mode = 'allow';
         decision = 'allowlist';
       }
+      // chrome.eval (0.7.0): the same exception, against its own
+      // list — an exact remembered expression runs silently; a
+      // stored "deny" for the capability still wins (checked next).
+      if (
+        mode === 'ask' &&
+        capability === 'chrome.eval' &&
+        isChromeEvalAllowed(policy, params.expression)
+      ) {
+        mode = 'allow';
+        decision = 'allowlist';
+      }
       if (mode === 'deny') {
         decision = 'deny';
         throw new RpcError('permission_denied', `Capability "${capability}" is set to "deny" in permissions.json.`);
@@ -832,6 +1017,13 @@ function createRpcHandler(deps) {
             addShellCommand(userDataPath, params.command);
           } catch (err) {
             console.error('[rpc] could not persist remembered shell command:', err.message);
+          }
+        }
+        if (capability === 'chrome.eval' && answer.remember) {
+          try {
+            addChromeEvalCommand(userDataPath, params.expression);
+          } catch (err) {
+            console.error('[rpc] could not persist remembered chrome.eval expression:', err.message);
           }
         }
       } else if (decision === 'none') {

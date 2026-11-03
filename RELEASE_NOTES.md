@@ -1,36 +1,46 @@
-# Muse Desktop 0.6.2
+# Muse Desktop 0.7.0
 
-**Installed builds can update in place now.**
+**Muse can drive a dedicated Chrome window on this PC now.**
 
-Through 0.6.1, a Muse installed from the Setup could *see* new
-releases but not apply them — the prompt just explained that
-updates are portable-only, and updating meant downloading and
-running the new Setup by hand. That gap is closed:
+A new Bridge tool family, `chrome.*`, lets Muse operate a Google
+Chrome window through the Chrome DevTools Protocol — behind the
+same token, permission prompts, and audit log as every other
+Bridge tool.
 
-- When an update is ready, an installed Muse now offers
-  **Install update**. Behind that button it downloads the new
-  `Muse-Setup-<version>.exe` and puts it through the same
-  fail-closed verification as always — SHA-256 against
-  `SHA256SUMS.txt` **and** the Authenticode signer fingerprint
-  against the pinned Muse Desktop certificate
-  (`0E:C7:DE:56:5D:F4:D6:70:32:07:47:5F:84:09:26:12:3D:03:BE:1B:8F:3D:38:C5:88:5F:22:D6:22:14:3B:DF`,
-  unchanged). Only a verified installer is ever launched. Muse
-  then closes and the Setup swaps the build in place; your
-  settings, permissions, and Bridge token live in userData and are
-  untouched.
-- **Skipping versions is fine.** The updater always offers the
-  latest release, so 0.6.0 installs jump straight here — and this
-  build includes everything from 0.6.1, including the
-  remember-my-choice permission prompts (per-capability remember;
-  `shell.run` remembers the exact command only).
-- **Update installs no longer re-ask where the Muse folder
-  lives.** The installer's folder page and its hand-off file are
-  first-install-only now, guarded on both sides (the installer
-  skips them when a settings file exists; the app ignores a stale
-  hand-off on an existing install), so an update can never move
-  your assistant folder by accident.
+- **A dedicated profile, not your browser.** The controlled Chrome
+  uses its own profile (`%APPDATA%\Muse\chrome-profile`), kept
+  across updates and completely separate from your everyday Chrome.
+  You sign into sites there deliberately, once each. Your real
+  Chrome — its tabs, its sessions — is never touched.
+- **Loopback only, always.** Chrome is launched with its debugging
+  port bound to `127.0.0.1` on an OS-assigned port. The port is
+  never exposed to the LAN or the tailnet; the Bridge is the only
+  door in.
+- **Visible, always.** The controlled window is a normal window on
+  your desktop — never headless, never hidden. You can watch
+  everything it does and take over with your own mouse or keyboard
+  at any time. Sign-in codes and 2FA remain yours to type.
+- **The tools:** `chrome.launch` / `chrome.status` / `chrome.close`
+  (one shared capability), `chrome.tabs` (list, open, switch,
+  close), `chrome.navigate` (a URL, or back / forward / reload),
+  `chrome.snapshot` (the page as structured text — links, buttons,
+  and fields, each with an id — plus an optional screenshot),
+  `chrome.click` and `chrome.press` (real input events on real
+  elements, addressed by snapshot id or CSS selector),
+  `chrome.type` (its prompt shows exactly what will be typed; the
+  audit log records only the target and the character count), and
+  `chrome.eval` (run a script in the page).
+- **`chrome.eval` is gated exactly like `shell.run`.** The
+  capability can never be set to always-allow — a hand-edited
+  `permissions.json` cannot silence it. Its prompt shows the exact
+  script, and "remember" stores that one exact script
+  (`chromeEvalAllowlist` in `permissions.json`): change one
+  character and it asks again. A stored "deny" still beats the
+  list.
+- **Passwords stay out of snapshots.** A snapshot reports a
+  password field's type, never its value.
 
-Portable builds are unchanged: same self-swap, same "Restart to
-update," same one-generation rollback. The rollback net stays
-portable-only by design — an installed build's previous version is
-the previous Setup.
+Everything else is unchanged. Updating works as before — portable
+builds self-swap, installed builds offer **Install update** — and
+skipping versions is fine: the updater always offers the latest
+release.

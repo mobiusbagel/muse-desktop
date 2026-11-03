@@ -106,6 +106,8 @@ const {
   loadPolicy,
   addShellCommand,
   isShellCommandAllowed,
+  addChromeEvalCommand,
+  isChromeEvalAllowed,
 } = require('../src/permissions');
 const {
   ScreenCaptureError,
@@ -117,6 +119,20 @@ const {
   normalizeDisplays,
   createScreenList,
 } = require('../src/screenCapture');
+const {
+  ChromeControlError,
+  createChromeControl,
+  buildLaunchArgs,
+  parseDevToolsActivePort,
+  keyDefinition,
+  serializeEvalValue,
+  validateNavigateParams,
+  validateTabsParams,
+  validateTypeParams,
+  validatePressParams,
+  validateEvalParams,
+  validateClickParams,
+} = require('../src/chromeControl');
 const {
   parseAuditLogText,
   formatActivity,
@@ -4064,6 +4080,354 @@ test('0.5.9 activity: delete and move summaries', () => {
     describeEntry({ method: 'fs.move', params: { path: 'C:\\a.txt', newPath: 'C:\\b.txt' } }),
     'Move: C:\\a.txt → C:\\b.txt',
   );
+});
+
+// --- 0.7.0: chrome.* — dedicated Chrome profile over DevTools --------------
+
+test('0.7.0: launch args pin the dedicated profile + loopback debugging, never headless', () => {
+  const args = buildLaunchArgs('C:\\Users\\you\\AppData\\Roaming\\Muse\\chrome-profile');
+  assert.ok(args.includes('--user-data-dir=C:\\Users\\you\\AppData\\Roaming\\Muse\\chrome-profile'));
+  assert.ok(args.includes('--remote-debugging-address=127.0.0.1'), 'debugging is loopback only');
+  assert.ok(args.includes('--remote-debugging-port=0'), 'OS-assigned port, read from the port file');
+  assert.ok(!args.some((a) => a.includes('headless')), 'the window stays visible — no headless, ever');
+  const withUrl = buildLaunchArgs('P', 'https://example.com/');
+  assert.strictEqual(withUrl[withUrl.length - 1], 'https://example.com/', 'the URL goes last');
+});
+
+test('0.7.0: DevToolsActivePort parsing', () => {
+  assert.deepStrictEqual(parseDevToolsActivePort('49152\n/devtools/browser/abc\n'), {
+    port: 49152,
+    browserPath: '/devtools/browser/abc',
+  });
+  assert.strictEqual(parseDevToolsActivePort(''), null);
+  assert.strictEqual(parseDevToolsActivePort('not-a-port'), null);
+  assert.strictEqual(parseDevToolsActivePort(null), null);
+  assert.strictEqual(parseDevToolsActivePort('70000'), null, 'out-of-range port rejected');
+});
+
+test('0.7.0: chrome validators reject bad params before any gate', () => {
+  const bad = (fn, params) =>
+    assert.throws(() => fn(params), (err) => err instanceof ChromeControlError && err.code === 'invalid_params');
+  bad(validateNavigateParams, {});
+  bad(validateNavigateParams, { url: 'ftp://example.com/' });
+  bad(validateNavigateParams, { url: 'javascript:alert(1)' });
+  assert.deepStrictEqual(validateNavigateParams({ url: 'https://example.com/' }), { url: 'https://example.com/' });
+  assert.deepStrictEqual(validateNavigateParams({ action: 'back' }), { action: 'back' });
+  bad(validateTabsParams, { action: 'open' });
+  bad(validateTabsParams, { action: 'sideways' });
+  bad(validateTabsParams, { action: 'close' });
+  assert.deepStrictEqual(validateTabsParams({}), { action: 'list' });
+  bad(validateTypeParams, { id: 'e1' });
+  bad(validateTypeParams, { text: 'hi' });
+  assert.deepStrictEqual(validateTypeParams({ selector: '#q', text: 'hi', clear: true }), {
+    ref: { selector: '#q' },
+    text: 'hi',
+    clear: true,
+  });
+  bad(validateClickParams, {});
+  bad(validateEvalParams, { expression: '   ' });
+  bad(validatePressParams, { key: 'Enter', modifiers: ['Hyper'] });
+  assert.deepStrictEqual(validatePressParams({ key: 'a', modifiers: ['Control'] }), { key: 'a', modifiers: 2 });
+});
+
+test('0.7.0: key definitions + eval serialization', () => {
+  assert.strictEqual(keyDefinition('Enter').vk, 13);
+  assert.strictEqual(keyDefinition(' ').code, 'Space');
+  assert.strictEqual(keyDefinition('F5').vk, 116);
+  assert.strictEqual(keyDefinition('a').code, 'KeyA');
+  assert.strictEqual(keyDefinition('7').code, 'Digit7');
+  assert.throws(() => keyDefinition('Banana'), /unsupported key/);
+  assert.strictEqual(serializeEvalValue(undefined), null);
+  assert.strictEqual(serializeEvalValue('short'), 'short');
+  const long = serializeEvalValue('x'.repeat(70_000));
+  assert.ok(long.length < 70_000 && long.endsWith('…'), 'long strings are capped with a marker');
+  assert.strictEqual(serializeEvalValue({ a: 1 }), '{"a":1}');
+});
+
+// A fake Chrome transport: http /json/version, a WebSocket that
+// answers CDP like a one-tab Chrome, and a spawn that "starts" it by
+// writing the DevToolsActivePort file into the profile dir.
+function makeFakeChrome() {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-chrome-'));
+  const fake = {
+    profileDir,
+    sent: [],
+    spawnCalls: [],
+    dead: false,
+    elementGone: false,
+    child: null,
+  };
+  const snapshotPayload = {
+    url: 'https://example.com/',
+    title: 'Example',
+    text: 'Hello page',
+    elements: [{ id: 'e1', kind: 'button', text: 'Go', x: 10, y: 20 }],
+    truncated: false,
+  };
+  const deliver = (obj) => {
+    if (fake.deliverMessage) fake.deliverMessage(JSON.stringify(obj));
+  };
+  const respond = (msg) => {
+    const reply = (result) => deliver({ id: msg.id, result });
+    switch (msg.method) {
+      case 'Target.getTargets':
+        return reply({ targetInfos: [{ targetId: 'T1', type: 'page', url: 'https://example.com/', title: 'Example' }] });
+      case 'Target.attachToTarget':
+        return reply({ sessionId: 'S1' });
+      case 'Target.createTarget':
+        return reply({ targetId: 'T2' });
+      case 'Page.enable':
+      case 'Runtime.enable':
+        return reply({});
+      case 'Page.navigate':
+        reply({});
+        setTimeout(() => deliver({ method: 'Page.loadEventFired', sessionId: msg.sessionId }), 0);
+        return;
+      case 'Page.getNavigationHistory':
+        return reply({ currentIndex: 0, entries: [{ id: 1, url: 'about:blank' }] });
+      case 'Page.captureScreenshot':
+        return reply({ data: 'QUJD' });
+      case 'Runtime.evaluate': {
+        const expr = msg.params.expression;
+        let value;
+        if (expr.includes('querySelectorAll')) value = snapshotPayload;
+        else if (expr.includes('scrollIntoViewIfNeeded')) value = fake.elementGone ? null : { x: 10, y: 20 };
+        else if (expr.includes('.focus()')) value = !fake.elementGone;
+        else value = 42;
+        return reply({ result: { type: 'object', value } });
+      }
+      case 'Browser.close':
+        fake.dead = true;
+        return reply({});
+      default:
+        return reply({});
+    }
+  };
+  fake.ws = {
+    send(str) {
+      const msg = JSON.parse(str);
+      fake.sent.push(msg);
+      respond(msg);
+    },
+    onMessage(fn) {
+      fake.deliverMessage = fn;
+    },
+    onClose(fn) {
+      fake.closeHandler = fn;
+    },
+    close() {
+      if (fake.closeHandler) fake.closeHandler();
+    },
+  };
+  fake.deps = {
+    profileDir,
+    findChrome: () => 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    spawn: (exe, args) => {
+      fake.spawnCalls.push({ exe, args });
+      fs.writeFileSync(path.join(profileDir, 'DevToolsActivePort'), '49152\n/devtools/browser/fake\n');
+      const child = {
+        pid: 4242,
+        killed: false,
+        _exit: null,
+        on(event, fn) {
+          if (event === 'exit') this._exit = fn;
+        },
+        kill() {
+          this.killed = true;
+          if (this._exit) this._exit(0);
+        },
+      };
+      fake.child = child;
+      return child;
+    },
+    httpRequest: async (url) => {
+      if (fake.dead) throw new Error('connect ECONNREFUSED');
+      assert.ok(url.endsWith('/json/version'), 'only the version endpoint is used over HTTP');
+      return { Browser: 'Chrome/140.0.0.0', webSocketDebuggerUrl: 'ws://127.0.0.1:49152/devtools/browser/fake' };
+    },
+    connectWebSocket: async (url) => {
+      assert.ok(url.startsWith('ws://127.0.0.1:'), 'the DevTools socket is loopback');
+      return fake.ws;
+    },
+    portPollIntervalMs: 5,
+    launchWaitMs: 2_000,
+    navigateWaitMs: 500,
+  };
+  return fake;
+}
+
+test('0.7.0: launch spawns the dedicated profile once; status reports the live browser', async () => {
+  const fake = makeFakeChrome();
+  const control = createChromeControl(fake.deps);
+  assert.deepStrictEqual(await control.status(), { running: false, profileDir: fake.profileDir });
+  const status = await control.launch({});
+  assert.strictEqual(fake.spawnCalls.length, 1);
+  assert.ok(fake.spawnCalls[0].args.includes('--remote-debugging-address=127.0.0.1'));
+  assert.strictEqual(status.running, true);
+  assert.strictEqual(status.port, 49152);
+  assert.strictEqual(status.chromeVersion, 'Chrome/140.0.0.0');
+  assert.strictEqual(status.tabs.length, 1);
+  await control.launch({});
+  assert.strictEqual(fake.spawnCalls.length, 1, 'a second launch adopts instead of respawning');
+});
+
+test('0.7.0: snapshot returns elements + text; screenshot rides along on request', async () => {
+  const fake = makeFakeChrome();
+  const control = createChromeControl(fake.deps);
+  await assert.rejects(() => control.snapshot({}), (err) => err.code === 'not_running');
+  await control.launch({});
+  const snap = await control.snapshot({});
+  assert.strictEqual(snap.title, 'Example');
+  assert.strictEqual(snap.elements[0].id, 'e1');
+  assert.strictEqual(snap.screenshot, undefined);
+  const withShot = await control.snapshot({ screenshot: true });
+  assert.deepStrictEqual(withShot.screenshot, { format: 'png', dataBase64: 'QUJD' });
+});
+
+test('0.7.0: click dispatches real mouse events at the element center; stale ids fail clean', async () => {
+  const fake = makeFakeChrome();
+  const control = createChromeControl(fake.deps);
+  await control.launch({});
+  const result = await control.click({ ref: { id: 'e1' } });
+  assert.strictEqual(result.clicked, 'e1');
+  const mouse = fake.sent.filter((m) => m.method === 'Input.dispatchMouseEvent');
+  assert.strictEqual(mouse.length, 2, 'press + release');
+  assert.strictEqual(mouse[0].params.x, 10);
+  assert.strictEqual(mouse[0].params.y, 20);
+  fake.elementGone = true;
+  await assert.rejects(() => control.click({ ref: { id: 'e99' } }), (err) => err.code === 'element_not_found');
+});
+
+test('0.7.0: type focuses, optionally clears, then inserts; press sends key pairs', async () => {
+  const fake = makeFakeChrome();
+  const control = createChromeControl(fake.deps);
+  await control.launch({});
+  const typed = await control.type({ ref: { selector: '#q' }, text: 'hello', clear: true });
+  assert.deepStrictEqual(typed, { typed: '#q', chars: 5 });
+  const methods = fake.sent.map((m) => m.method);
+  const insertAt = methods.indexOf('Input.insertText');
+  assert.ok(insertAt > 0, 'text was inserted');
+  assert.ok(methods.slice(0, insertAt).includes('Input.dispatchKeyEvent'), 'clear sent select-all keys first');
+  assert.deepStrictEqual(fake.sent[insertAt].params, { text: 'hello' });
+  fake.sent.length = 0;
+  await control.press({ key: 'Enter', modifiers: 0 });
+  assert.deepStrictEqual(
+    fake.sent.filter((m) => m.method === 'Input.dispatchKeyEvent').map((m) => m.params.type),
+    ['keyDown', 'keyUp'],
+  );
+});
+
+test('0.7.0: navigate follows loads; back with no history is a clean error; close shuts down', async () => {
+  const fake = makeFakeChrome();
+  const control = createChromeControl(fake.deps);
+  await control.launch({});
+  const nav = await control.navigate({ url: 'https://example.com/' });
+  assert.strictEqual(nav.loaded, true, 'the load event settled the navigation');
+  await assert.rejects(() => control.navigate({ action: 'back' }), (err) => err.code === 'tool_failed');
+  await control.close();
+  assert.ok(fake.sent.some((m) => m.method === 'Browser.close'), 'graceful Browser.close was attempted');
+  assert.strictEqual((await control.status()).running, false);
+});
+
+test('0.7.0: eval returns serialized values', async () => {
+  const fake = makeFakeChrome();
+  const control = createChromeControl(fake.deps);
+  await control.launch({});
+  assert.deepStrictEqual(await control.eval({ expression: '6 * 7' }), { result: '42' });
+});
+
+// --- 0.7.0: rpc wiring for the chrome family --------------------------------
+
+test('0.7.0: capability map + policy defaults for the chrome family', () => {
+  assert.strictEqual(METHOD_CAPABILITY['chrome.launch'], 'chrome.launch');
+  assert.strictEqual(METHOD_CAPABILITY['chrome.status'], 'chrome.launch', 'status shares the launch capability');
+  assert.strictEqual(METHOD_CAPABILITY['chrome.close'], 'chrome.launch', 'close shares the launch capability');
+  assert.strictEqual(METHOD_CAPABILITY['chrome.click'], 'chrome.act');
+  assert.strictEqual(METHOD_CAPABILITY['chrome.press'], 'chrome.act');
+  assert.strictEqual(METHOD_CAPABILITY['chrome.eval'], 'chrome.eval');
+  assert.strictEqual('chrome.status' in DEFAULT_POLICY.capabilities, false, 'no separate status key');
+  for (const cap of ['chrome.launch', 'chrome.tabs', 'chrome.navigate', 'chrome.snapshot', 'chrome.act', 'chrome.type', 'chrome.eval']) {
+    assert.strictEqual(DEFAULT_POLICY.capabilities[cap], 'ask', `${cap} defaults to ask`);
+  }
+  assert.ok(NEVER_ALLOW_CAPABILITIES.has('chrome.eval'), 'chrome.eval can never run on a stored allow');
+  // A policy file written before 0.7.0 gains the defaults, never a crash.
+  const env = makeEnv();
+  const policy = loadPolicy(env.userDataPath);
+  assert.strictEqual(policy.capabilities['chrome.navigate'], 'ask');
+  assert.deepStrictEqual(policy.chromeEvalAllowlist, []);
+});
+
+function makeChromeStub() {
+  const calls = [];
+  const stub = { calls };
+  for (const op of ['launch', 'status', 'close', 'tabs', 'navigate', 'snapshot', 'click', 'type', 'press', 'eval']) {
+    stub[op] = async (params) => {
+      calls.push({ op, params });
+      return { ok: true, op };
+    };
+  }
+  return stub;
+}
+
+test('0.7.0: rpc gate — ask grants run validated params; the audit never carries typed text', async () => {
+  const env = makeEnv();
+  const stub = makeChromeStub();
+  const handler = makeHandler(env, { chromeControl: stub });
+  const result = await handler('chrome.navigate', { url: 'https://example.com/' });
+  assert.strictEqual(result.ok, true);
+  assert.deepStrictEqual(stub.calls[0].params, { url: 'https://example.com/' }, 'the control received validated params');
+  await handler('chrome.type', { id: 'e2', text: 'secret words' });
+  const typeAudit = env.auditEntries().find((e) => e.method === 'chrome.type');
+  assert.strictEqual(typeAudit.params.ref, 'e2');
+  assert.strictEqual(typeAudit.params.chars, 12);
+  assert.ok(!JSON.stringify(typeAudit).includes('secret words'), 'typed text is never audited');
+});
+
+test('0.7.0: rpc gate — denial blocks, and validation precedes even an allowed capability', async () => {
+  const env = makeEnv({ 'chrome.navigate': 'allow' });
+  const stub = makeChromeStub();
+  const handler = makeHandler(env, { chromeControl: stub });
+  await expectRpcError(handler('chrome.navigate', { url: 'ftp://example.com/' }), 'invalid_params');
+  assert.strictEqual(stub.calls.length, 0, 'an invalid call never reaches the control');
+  const denying = makeHandler(env, {
+    chromeControl: stub,
+    prompt: async () => ({ allowed: false }),
+  });
+  await expectRpcError(denying('chrome.snapshot', {}), 'permission_denied');
+  assert.strictEqual(stub.calls.length, 0, 'a denied call never reaches the control');
+});
+
+test('0.7.0: chrome.eval — stored allow is coerced to ask; exact-expression remember works like shell.run', async () => {
+  const env = makeEnv({ 'chrome.eval': 'allow' });
+  const stub = makeChromeStub();
+  let prompts = 0;
+  const handler = makeHandler(env, {
+    chromeControl: stub,
+    prompt: async () => {
+      prompts += 1;
+      return { allowed: true, remember: true };
+    },
+  });
+  await handler('chrome.eval', { expression: 'document.title' });
+  assert.strictEqual(prompts, 1, 'a stored capability allow must NOT silence chrome.eval');
+  const policy = env.readPolicy();
+  assert.strictEqual(policy.capabilities['chrome.eval'], 'allow', 'the file keeps what was written...');
+  assert.deepStrictEqual(policy.chromeEvalAllowlist, ['document.title'], '...but the remember landed on the exact-expression list');
+  assert.ok(isChromeEvalAllowed(policy, 'document.title'));
+  assert.ok(!isChromeEvalAllowed(policy, 'document.title '), 'one trailing space is a different expression');
+  await handler('chrome.eval', { expression: 'document.title' });
+  assert.strictEqual(prompts, 1, 'the remembered expression runs without a prompt');
+  await handler('chrome.eval', { expression: 'document.URL' });
+  assert.strictEqual(prompts, 2, 'a different expression asks again');
+  addChromeEvalCommand(env.userDataPath, '1 + 1');
+  assert.ok(isChromeEvalAllowed(env.readPolicy(), '1 + 1'));
+});
+
+test('0.7.0: Activity lines for the chrome family', () => {
+  assert.strictEqual(describeEntry({ method: 'chrome.navigate', params: { url: 'https://x.test/' } }), 'Chrome: go to https://x.test/');
+  assert.strictEqual(describeEntry({ method: 'chrome.type', params: { ref: 'e2', chars: 12 } }), 'Chrome: type 12 chars into e2');
+  assert.strictEqual(describeEntry({ method: 'chrome.click', params: { ref: 'e3' } }), 'Chrome: click e3');
+  assert.strictEqual(describeEntry({ method: 'chrome.snapshot', params: {} }), 'Chrome: read page');
 });
 
 // ---------------------------------------------------------------------------

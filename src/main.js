@@ -6,7 +6,10 @@
 
 const { app, globalShortcut, ipcMain, dialog, desktopCapturer, screen, shell } = require('electron');
 const os = require('os');
+const fs = require('fs');
+const http = require('http');
 const path = require('path');
+const { spawn } = require('child_process');
 const { createMainWindow } = require('./mainWindow');
 const { createTray } = require('./tray');
 const { buildUserTasks, parseTaskArg, routeTaskArg } = require('./jumpList');
@@ -24,6 +27,7 @@ const { registerSettingsHandlers, setRemoteAccess } = require('./settingsHandler
 const { ensureBridgeToken } = require('./bridgeAuth');
 const { createRpcHandler } = require('./rpc');
 const { createScreenCapture, createScreenList } = require('./screenCapture');
+const { createChromeControl } = require('./chromeControl');
 const { createUpdater } = require('./updater');
 const { createPermissionPromptService } = require('./promptService');
 const { appendAuditLog } = require('./bridgeAudit');
@@ -55,6 +59,70 @@ let isQuitting = false;
 // the router does not navigate a window that is already loading
 // its destination.
 let coldStartSectionUrl = null;
+
+// Chrome control transport (0.7.0). chromeControl.js holds the
+// logic; these are the real OS pieces it injects. The DevTools
+// endpoint is loopback-only — every URL chromeControl.js builds
+// points at 127.0.0.1, and nothing here talks anywhere else.
+function findChromeExecutable() {
+  const candidates = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+  ];
+  if (process.env.LOCALAPPDATA) {
+    candidates.push(path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+  }
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // Keep looking.
+    }
+  }
+  return null;
+}
+
+function httpJsonRequest(url) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(10_000, () => req.destroy(new Error('DevTools HTTP request timed out.')));
+  });
+}
+
+function connectDevToolsWebSocket(url) {
+  return new Promise((resolve, reject) => {
+    if (typeof WebSocket !== 'function') {
+      reject(new Error('This runtime has no WebSocket client for the DevTools connection.'));
+      return;
+    }
+    const ws = new WebSocket(url);
+    const adapter = {
+      send: (str) => ws.send(str),
+      onMessage: (fn) => ws.addEventListener('message', (event) => fn(String(event.data))),
+      onClose: (fn) => ws.addEventListener('close', () => fn()),
+      close: () => {
+        try {
+          ws.close();
+        } catch {
+          // Already closed.
+        }
+      },
+    };
+    ws.addEventListener('open', () => resolve(adapter), { once: true });
+    ws.addEventListener('error', () => reject(new Error('Could not open the DevTools websocket.')), { once: true });
+  });
+}
 
 // The bridge status for the settings window, computed fresh from the
 // live setting + current interfaces (pure logic in bridgeNetwork.js).
@@ -493,6 +561,17 @@ if (!gotSingleInstanceLock) {
             isPrimary: d.id === primaryId,
           }));
         },
+      }),
+      // 0.7.0: chrome.* — drive the dedicated Chrome profile
+      // (userData/chrome-profile) over DevTools. The transport is
+      // wired here; validation, gating and the CDP client live in
+      // chromeControl.js + rpc.js.
+      chromeControl: createChromeControl({
+        profileDir: path.join(userDataPath, 'chrome-profile'),
+        findChrome: findChromeExecutable,
+        spawn: (exe, args) => spawn(exe, args, { stdio: 'ignore' }),
+        httpRequest: httpJsonRequest,
+        connectWebSocket: connectDevToolsWebSocket,
       }),
     });
 
