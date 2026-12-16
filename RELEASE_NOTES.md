@@ -1,3 +1,11 @@
+# Muse Bridge 0.8.3
+
+- **Installed-update installer launch fixed.** Updating an installed
+  copy closed the app but the Setup wizard never appeared (first seen
+  on the 0.8.1 → 0.8.2 update): the installer was spawned as a child
+  of the app and died with it. It now launches through WMI, parented
+  outside the app's process tree, with the old spawn as fallback.
+
 # Muse Bridge 0.8.2
 
 - **Blanket always-allow for shell commands.** Settings → Permissions

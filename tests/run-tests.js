@@ -193,6 +193,7 @@ const {
   buildSwapScript,
   buildWmiLaunchCommand,
   buildWmiCreateCommand,
+  installerCommandLine,
   parseApplyLog,
   applyOutcomeLabel,
   APPLY_LOG_NAME,
@@ -2105,6 +2106,28 @@ test('0.5.2 WMI launch command: exact quoting for paths with spaces (and apostro
     "an apostrophe in the path is doubled for the PowerShell string literal",
   );
   assert.ok(apostrophe.includes('Win32_Process'), 'the process is created through WMI');
+});
+
+test('installed update: the Setup exe launches through WMI, not as a child of the quitting app', () => {
+  const setup = 'C:\\Users\\Some One\\AppData\\Roaming\\Muse Bridge\\updates\\0.8.2\\Muse-Setup-0.8.2.exe';
+  assert.strictEqual(
+    installerCommandLine(setup),
+    `"${setup}"`,
+    'the Setup path is double-quoted for the WMI command line (it contains spaces)',
+  );
+  const cmd = buildWmiCreateCommand(installerCommandLine(setup));
+  assert.ok(cmd.includes('Win32_Process'), 'the installer is created through WMI, outside the app tree');
+  assert.ok(
+    cmd.includes(`'\"${setup}\"'`),
+    'the quoted Setup path sits inside the single-quoted PowerShell literal',
+  );
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'updater.js'), 'utf8');
+  const launcher = src.slice(src.indexOf('function defaultLaunchInstaller'));
+  assert.ok(
+    launcher.indexOf('defaultLaunchViaWmi(installerCommandLine(exePath))') <
+      launcher.indexOf('return spawnDetached(exePath)'),
+    'WMI is the primary installer launch; the detached spawn is only the fallback',
+  );
 });
 
 test('0.5.2 apply: a WMI launch failure falls back to the direct spawn and audits via', async () => {

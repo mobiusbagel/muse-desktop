@@ -518,14 +518,34 @@ function buildSwapScript({ pid, currentExePath, newExePath, logPath, targetVersi
 
 // Fallback launcher (the 0.5.0 mechanism): a detached child of the
 // app. Only used when the WMI launch errors — a chance beats none.
-// Launches a verified Setup exe for an installed run's update
-// (0.6.2): detached and unref'd so it survives this app quitting,
-// which apply() triggers right after. No silent flag: the user sees
-// the installer run and finish, like any app update wizard.
-function defaultLaunchInstaller(exePath) {
+function spawnDetached(exePath) {
   const child = spawn(exePath, [], { detached: true, stdio: 'ignore' });
   child.unref();
   return child;
+}
+
+// Launches a verified Setup exe for an installed run's update
+// (0.6.2). apply() quits the app immediately after this returns, so
+// the installer must not be a child of the app: the 0.5.0/0.5.1
+// field failure was exactly a detached child dying with the app's
+// process tree/job on exit, and the first installed-path update
+// (0.8.1 -> 0.8.2, 2026-12-16) left no installer and no daemon
+// running. Launch through WMI instead — parented to the WMI
+// service, outside the app's tree, like the swap script — and fall
+// back to the detached spawn only if the WMI launch errors. No
+// silent flag: the user sees the installer run and finish, like
+// any app update wizard.
+function installerCommandLine(exePath) {
+  return `"${exePath}"`;
+}
+
+function defaultLaunchInstaller(exePath) {
+  try {
+    defaultLaunchViaWmi(installerCommandLine(exePath));
+    return null;
+  } catch {
+    return spawnDetached(exePath);
+  }
 }
 
 function defaultSpawnSwapScript(scriptPath) {
@@ -1122,6 +1142,8 @@ module.exports = {
   buildSwapScript,
   buildWmiCreateCommand,
   buildWmiLaunchCommand,
+  installerCommandLine,
+  defaultLaunchInstaller,
   defaultLaunchViaWmi,
   defaultLaunchSwapScript,
   parseApplyLog,
