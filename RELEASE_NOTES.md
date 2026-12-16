@@ -1,3 +1,9 @@
+# Muse Bridge 0.8.1
+
+- **Permission prompt button renamed.** "Allow once" is now just
+  "Allow" — the remember checkbox already decides whether the
+  choice is kept, so the button no longer implies otherwise.
+
 # Muse Bridge 0.8.0
 
 **Muse Desktop becomes Muse Bridge: a headless daemon.**
