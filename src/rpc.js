@@ -17,16 +17,14 @@
 // it shares the screen.capture capability and its audit summary
 // carries the display count only.
 //
-// fs.delete / fs.move (0.5.9) complete the fs family. Each is its own
-// capability, defaulted to "ask"; a permissions.json written before
-// 0.5.9 has no key for them, and the policy loader defaults missing
-// keys to "ask" — never a crash, never a silent allow. fs.move jails
-// BOTH endpoints and refuses before the prompt when the source is
-// missing, the destination already exists, or a folder would move
-// into its own subtree. fs.delete's prompt names the blast radius
-// (file, or folder + recursive item count) computed pre-approval, and
-// its audit summary carries the kind/count from the result. fs.list
-// entries carry createdAt / modifiedAt timestamps since 0.5.9.
+// 0.8.0 (the Bridge-daemon subtraction): fs.mkdir / fs.delete /
+// fs.move / app.launch / process.list / process.kill were removed —
+// the official Muse app covers general file and app operations, and
+// this app keeps only what it cannot do. The method set is exactly
+// fs.list / fs.read / fs.write, shell.run, screen.capture /
+// screen.list, and the chrome.* family (16 methods). Stale
+// capability keys for the removed methods in an older
+// permissions.json are ignored: no method maps to them.
 //
 // chrome.* (0.7.0) drives a dedicated Chrome profile over the
 // DevTools Protocol (see chromeControl.js). The family follows the
@@ -48,7 +46,7 @@
 // can be unit-tested in plain Node with stubs.
 'use strict';
 
-const { execFile, spawn } = require('child_process');
+const { execFile, spawn } = require('child_process'); // execFile: taskkill tree-kill
 const fs = require('fs');
 const path = require('path');
 const {
@@ -62,7 +60,6 @@ const {
   effectivePolicyMode,
   sanitizePromptAnswer,
 } = require('./permissions');
-const { folderSizeBytes } = require('./assistantFolder');
 const { appendAuditLog } = require('./bridgeAudit');
 const {
   ScreenCaptureError,
@@ -93,7 +90,6 @@ const {
 } = require('./chromeControl');
 
 const MAX_READ_BYTES = 1024 * 1024; // fs.read hard cap: 1 MB
-const BYTES_PER_GB = 1024 ** 3;
 const DEFAULT_PROMPT_TIMEOUT_MS = 60_000;
 // shell.run limits (0.4.0): a command gets 30 s by default and never
 // more than 120 s; each output stream is captured up to 64 KB.
@@ -110,16 +106,11 @@ class RpcError extends Error {
   }
 }
 
+// Exactly 16 methods (0.8.0). Anything else is unknown_method.
 const METHOD_CAPABILITY = {
   'fs.list': 'fs.list',
   'fs.read': 'fs.read',
   'fs.write': 'fs.write',
-  'fs.mkdir': 'fs.write',
-  'fs.delete': 'fs.delete',
-  'fs.move': 'fs.move',
-  'app.launch': 'app.launch',
-  'process.list': 'process.list',
-  'process.kill': 'process.kill',
   'shell.run': 'shell.run',
   'screen.capture': 'screen.capture',
   // screen.list shares the capture capability by design (0.5.3): one
@@ -140,7 +131,7 @@ const METHOD_CAPABILITY = {
   'chrome.eval': 'chrome.eval',
 };
 
-const FS_METHODS = new Set(['fs.list', 'fs.read', 'fs.write', 'fs.mkdir', 'fs.delete', 'fs.move']);
+const FS_METHODS = new Set(['fs.list', 'fs.read', 'fs.write']);
 // Methods refused with storage_moving while an assistant-folder move
 // runs: the fs tools (their scope is in flux), shell.run (its
 // working directory is the assistant folder being moved), and the
@@ -202,135 +193,9 @@ function assertInScope(canonicalTarget, settings, policy) {
   );
 }
 
-// Recursive item count under a directory (files + folders) — the
-// blast radius an fs.delete prompt shows BEFORE approval. Unreadable
-// subfolders are skipped rather than failing the count: the same
-// mid-flight tolerance fs.list applies to vanishing entries.
-function countDirectoryItems(dir) {
-  let count = 0;
-  const pending = [dir];
-  while (pending.length > 0) {
-    const current = pending.pop();
-    let entries;
-    try {
-      entries = fs.readdirSync(current, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      count += 1;
-      if (entry.isDirectory()) pending.push(path.join(current, entry.name));
-    }
-  }
-  return count;
-}
-
-// The fs.delete prompt description: what exactly is about to be
-// deleted — a file, or a folder with its recursive item count. A
-// missing target falls back to the bare path; execute() then refuses
-// it cleanly if the call is approved anyway.
-function describeDeleteTarget(canonicalTarget) {
-  let stat;
-  try {
-    stat = fs.statSync(canonicalTarget);
-  } catch {
-    return canonicalTarget;
-  }
-  if (!stat.isDirectory()) return `Delete file: ${canonicalTarget}`;
-  const count = countDirectoryItems(canonicalTarget);
-  return `Delete folder: ${canonicalTarget} (${count} item${count === 1 ? '' : 's'})`;
-}
-
-// fs.move's pre-gate refusals, checked after scoping and BEFORE the
-// prompt — the user is never asked to approve a move that cannot run:
-// the source must exist, the destination must not (no silent
-// overwrite), and a folder may not move into its own subtree.
-function assertMovable(canonicalSource, canonicalDestination) {
-  let stat;
-  try {
-    stat = fs.statSync(canonicalSource);
-  } catch {
-    throw new RpcError('invalid_params', `Source does not exist: ${canonicalSource}`);
-  }
-  if (fs.existsSync(canonicalDestination)) {
-    throw new RpcError('invalid_params', `Destination already exists: ${canonicalDestination}`);
-  }
-  if (stat.isDirectory() && isInsideDir(canonicalDestination, canonicalSource)) {
-    throw new RpcError('invalid_params', `Cannot move a folder into its own subtree: ${canonicalSource}`);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Default OS operations (overridable in tests)
 // ---------------------------------------------------------------------------
-
-function defaultLaunchApp(target) {
-  return new Promise((resolve, reject) => {
-    let child;
-    const options = { detached: true, stdio: 'ignore' };
-    if (process.platform === 'win32') {
-      // `start` handles exe paths, folders, documents and URLs uniformly.
-      child = spawn('cmd.exe', ['/c', 'start', '', target], { ...options, windowsHide: true });
-    } else if (process.platform === 'darwin') {
-      child = spawn('open', [target], options);
-    } else {
-      child = spawn(target, [], options);
-    }
-    child.on('error', reject);
-    child.unref();
-    resolve({ launched: target });
-  });
-}
-
-function parseTasklistCsv(text) {
-  const processes = [];
-  for (const line of text.split(/\r?\n/)) {
-    const match = line.match(/^"((?:[^"]|"")*)","(\d+)","[^"]*","[^"]*","([\d,]+) K"/);
-    if (!match) continue;
-    processes.push({
-      name: match[1].replace(/""/g, '"'),
-      pid: Number(match[2]),
-      memoryBytes: Number(match[3].replace(/,/g, '')) * 1024,
-    });
-  }
-  return processes;
-}
-
-function parsePs(text) {
-  const processes = [];
-  for (const line of text.split(/\r?\n/)) {
-    const match = line.trim().match(/^(\d+)\s+(.+?)\s+(\d+)$/);
-    if (!match) continue;
-    processes.push({ pid: Number(match[1]), name: match[2], memoryBytes: Number(match[3]) * 1024 });
-  }
-  return processes;
-}
-
-function defaultListProcesses() {
-  return new Promise((resolve, reject) => {
-    const done = (err, stdout) => {
-      if (err) return reject(new RpcError('tool_failed', `Could not list processes: ${err.message}`));
-      resolve({ processes: process.platform === 'win32' ? parseTasklistCsv(stdout) : parsePs(stdout) });
-    };
-    if (process.platform === 'win32') {
-      execFile('tasklist', ['/fo', 'csv', '/nh'], { maxBuffer: 16 * 1024 * 1024 }, done);
-    } else {
-      execFile('ps', ['-eo', 'pid=,comm=,rss='], { maxBuffer: 16 * 1024 * 1024 }, done);
-    }
-  });
-}
-
-function defaultKillProcess(pid) {
-  if (pid === process.pid) {
-    throw new RpcError('invalid_params', 'Refusing to kill the Muse app itself.');
-  }
-  try {
-    process.kill(pid, 'SIGTERM');
-  } catch (err) {
-    throw new RpcError('tool_failed', `Could not kill pid ${pid}: ${err.message}`);
-  }
-  return { pid, signal: 'SIGTERM' };
-}
 
 // Kill a spawned command and everything it spawned. Windows: taskkill's
 // /t takes the whole tree. POSIX: the child was spawned detached (its
@@ -452,27 +317,12 @@ function paramsSummary(method, params, result) {
   switch (method) {
     case 'fs.list':
     case 'fs.read':
-    case 'fs.mkdir':
       return { path: params && params.path };
     case 'fs.write':
       return {
         path: params && params.path,
         bytes: params && typeof params.content === 'string' ? Buffer.byteLength(params.content, 'utf8') : 0,
       };
-    case 'fs.delete':
-      // Kind/count from the result, on success only (the
-      // screen.capture pattern) — a refused delete logs the bare path.
-      return {
-        path: params && params.path,
-        ...(result && typeof result.kind === 'string' ? { kind: result.kind } : {}),
-        ...(result && Number.isInteger(result.count) ? { count: result.count } : {}),
-      };
-    case 'fs.move':
-      return { path: params && params.path, newPath: params && params.newPath };
-    case 'app.launch':
-      return { target: params && params.target };
-    case 'process.kill':
-      return { pid: params && params.pid };
     case 'shell.run':
       return { summary: capCommandForAudit(params && params.command) };
     case 'screen.capture':
@@ -518,20 +368,8 @@ function paramsSummary(method, params, result) {
   }
 }
 
-function promptDetail(method, params, resolvedPath, canonicalNewTarget) {
+function promptDetail(method, params, resolvedPath) {
   switch (method) {
-    case 'app.launch':
-      return `Launch: ${params.target}`;
-    case 'fs.delete':
-      // Name + file-vs-folder + recursive count, computed now — the
-      // user approves the blast radius, not just a path.
-      return describeDeleteTarget(resolvedPath);
-    case 'fs.move':
-      return `Move: ${resolvedPath} → ${canonicalNewTarget}`;
-    case 'process.kill':
-      return `Kill process pid ${params.pid}`;
-    case 'process.list':
-      return 'List running processes';
     case 'shell.run':
       // The prompt shows the EXACT command string, untruncated — the
       // user approves precisely what will run.
@@ -635,9 +473,6 @@ function createRpcHandler(deps) {
     isMoving,
     prompt,
     promptTimeoutMs = DEFAULT_PROMPT_TIMEOUT_MS,
-    launchApp = defaultLaunchApp,
-    listProcesses = defaultListProcesses,
-    killProcess = defaultKillProcess,
     runShell = defaultRunShell,
     captureScreen = defaultCaptureScreen,
     listScreens = defaultListScreens,
@@ -692,26 +527,7 @@ function createRpcHandler(deps) {
     });
   }
 
-  function assertWriteWithinCap(settings, canonicalTarget, content) {
-    // The cap applies to the assistant folder only.
-    if (!isInsideDir(canonicalTarget, canonicalPath(settings.assistantFolder))) return;
-    let existingBytes = 0;
-    try {
-      existingBytes = fs.statSync(canonicalTarget).size;
-    } catch {
-      // New file — nothing to subtract.
-    }
-    const projected = folderSizeBytes(settings.assistantFolder) - existingBytes + Buffer.byteLength(content, 'utf8');
-    const capBytes = settings.maxStorageGB * BYTES_PER_GB;
-    if (projected > capBytes) {
-      throw new RpcError(
-        'storage_cap',
-        `Write refused: it would push the assistant folder to ${projected} bytes, past the ${capBytes}-byte cap.`,
-      );
-    }
-  }
-
-  async function execute(method, params, canonicalTarget, settings, canonicalNewTarget) {
+  async function execute(method, params, canonicalTarget, settings) {
     switch (method) {
       case 'fs.list': {
         const entries = fs.readdirSync(canonicalTarget, { withFileTypes: true });
@@ -753,55 +569,9 @@ function createRpcHandler(deps) {
         if (typeof params.content !== 'string') {
           throw new RpcError('invalid_params', 'fs.write requires a string "content" parameter.');
         }
-        assertWriteWithinCap(settings, canonicalTarget, params.content);
         fs.mkdirSync(path.dirname(canonicalTarget), { recursive: true });
         fs.writeFileSync(canonicalTarget, params.content, 'utf8');
         return { path: canonicalTarget, bytes: Buffer.byteLength(params.content, 'utf8') };
-      }
-      case 'fs.mkdir': {
-        fs.mkdirSync(canonicalTarget, { recursive: true });
-        return { path: canonicalTarget };
-      }
-      case 'fs.delete': {
-        let stat;
-        try {
-          stat = fs.statSync(canonicalTarget);
-        } catch {
-          throw new RpcError('invalid_params', `Path does not exist: ${canonicalTarget}`);
-        }
-        if (stat.isDirectory()) {
-          // Count BEFORE deleting: the result (and the audit line
-          // built from it) reports the recursive blast radius.
-          const count = countDirectoryItems(canonicalTarget);
-          fs.rmSync(canonicalTarget, { recursive: true });
-          return { path: canonicalTarget, kind: 'directory', count };
-        }
-        fs.unlinkSync(canonicalTarget);
-        return { path: canonicalTarget, kind: 'file' };
-      }
-      case 'fs.move': {
-        // Source/destination were validated before the gate
-        // (assertMovable). renameSync is the whole operation: both
-        // endpoints sit inside the same scoped roots, so this is a
-        // same-volume rename by construction — an EXDEV surprise is
-        // surfaced as-is, never papered over with copy+delete.
-        fs.renameSync(canonicalTarget, canonicalNewTarget);
-        return { path: canonicalTarget, newPath: canonicalNewTarget };
-      }
-      case 'app.launch': {
-        if (typeof params.target !== 'string' || params.target.trim() === '') {
-          throw new RpcError('invalid_params', 'app.launch requires a non-empty "target" parameter.');
-        }
-        return launchApp(params.target);
-      }
-      case 'process.list': {
-        return listProcesses();
-      }
-      case 'process.kill': {
-        if (!Number.isInteger(params.pid) || params.pid <= 0) {
-          throw new RpcError('invalid_params', 'process.kill requires a positive integer "pid".');
-        }
-        return killProcess(params.pid);
       }
       case 'shell.run': {
         // The command itself was validated before the permission gate
@@ -918,7 +688,6 @@ function createRpcHandler(deps) {
 
       // Scope first: never prompt for a path that will be refused anyway.
       let canonicalTarget = null;
-      let canonicalNewTarget = null;
       if (FS_METHODS.has(method)) {
         const rawPath = method === 'fs.list' && (params.path === undefined || params.path === '') ? '.' : params.path;
         canonicalTarget = resolveRequestedPath(rawPath, settings);
@@ -927,25 +696,6 @@ function createRpcHandler(deps) {
         } catch (err) {
           decision = 'scope-refused';
           throw err;
-        }
-        if (method === 'fs.move') {
-          // The destination is jailed with the same rules as the
-          // source: an out-of-scope newPath is scope_refused here,
-          // before any prompt, exactly like a bad source path.
-          if (typeof params.newPath !== 'string' || params.newPath.trim() === '') {
-            throw new RpcError('invalid_params', 'fs.move requires a non-empty string "newPath" parameter.');
-          }
-          canonicalNewTarget = resolveRequestedPath(params.newPath, settings);
-          try {
-            assertInScope(canonicalNewTarget, settings, policy);
-          } catch (err) {
-            decision = 'scope-refused';
-            throw err;
-          }
-          // Missing source / existing destination / folder into its
-          // own subtree: refused BEFORE the gate too (see
-          // assertMovable) — no prompt for a move that cannot run.
-          assertMovable(canonicalTarget, canonicalNewTarget);
         }
       }
 
@@ -987,7 +737,7 @@ function createRpcHandler(deps) {
           await askPermission({
             capability,
             method,
-            detail: promptDetail(method, params, canonicalTarget, canonicalNewTarget),
+            detail: promptDetail(method, params, canonicalTarget),
             // What the prompt's "remember my choice" checkbox buys:
             // 'capability' = a stored policy "allow" (never offered
             // for shell.run); 'command' = this exact string goes on
@@ -1030,7 +780,7 @@ function createRpcHandler(deps) {
         decision = 'allow';
       }
 
-      const result = await execute(method, params, canonicalTarget, settings, canonicalNewTarget);
+      const result = await execute(method, params, canonicalTarget, settings);
       audit(method, params, decision, 'ok', undefined, result);
       return result;
     } catch (err) {
@@ -1055,9 +805,6 @@ module.exports = {
   _internals: {
     isInsideDir,
     canonicalPath,
-    parseTasklistCsv,
-    parsePs,
-    defaultKillProcess,
     defaultRunShell,
     capCommandForAudit,
     promptDetail,

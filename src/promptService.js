@@ -62,7 +62,7 @@ function createPermissionPromptService({ timeoutMs = 60_000 } = {}) {
         minimizable: false,
         maximizable: false,
         alwaysOnTop: true,
-        title: 'Muse — Permission Request',
+        title: 'Muse Bridge — Permission Request',
         icon: path.join(__dirname, '..', 'assets', 'icon.png'),
         autoHideMenuBar: true,
         webPreferences: {

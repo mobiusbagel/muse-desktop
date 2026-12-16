@@ -15,7 +15,7 @@ function createActivityWindow() {
     height: 560,
     minWidth: 560,
     minHeight: 360,
-    title: 'Muse — Bridge Activity',
+    title: 'Muse Bridge — Bridge Activity',
     icon: path.join(__dirname, '..', 'assets', 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: {

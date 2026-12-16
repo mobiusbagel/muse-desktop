@@ -96,7 +96,7 @@ jobs:
         run: |
           $setup = Get-ChildItem dist\Muse-Setup-*.exe | Select-Object -First 1
           if (-not $setup) { throw "No Muse-Setup-*.exe in dist/" }
-          & scripts\verify-signature.ps1 -File dist\win-unpacked\Muse.exe
+          & scripts\verify-signature.ps1 -File dist\win-unpacked\Muse Bridge.exe
           & scripts\verify-signature.ps1 -File dist\Muse-Portable.exe
           & scripts\verify-signature.ps1 -File $setup.FullName
 
@@ -127,7 +127,7 @@ jobs:
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          name: Muse Desktop ${{ github.ref_name }}
+          name: Muse Bridge ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           files: |
             dist/Muse-Portable.exe

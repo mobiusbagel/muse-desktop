@@ -9,8 +9,8 @@
 //
 // This module owns creating that structure (including case-normalizing
 // the subfolder names — 0.2.0 and earlier created lowercase workspace/
-// shared) and the storage accounting against the configured cap
-// (settings.maxStorageGB).
+// shared) and reporting its size. (The storage cap that size was once
+// measured against was removed in 0.8.0.)
 'use strict';
 
 const fs = require('fs');
@@ -18,7 +18,6 @@ const path = require('path');
 
 const ASSISTANT_FOLDER_NAME = 'Muse';
 const SUBFOLDERS = ['Workspace', 'Shared'];
-const BYTES_PER_GB = 1024 ** 3;
 
 /** The assistant folder that lives under a user-picked parent location. */
 function destinationForParent(parentDir) {
@@ -131,19 +130,12 @@ function folderSizeBytes(root) {
   return total;
 }
 
-function round2(n) {
-  return Math.round(n * 100) / 100;
-}
-
+// Folder + exact size, for the bridge /storage endpoint and the
+// startup log line. No cap fields since 0.8.0 — there is no cap.
 function getStorageInfo(settings) {
-  const usedBytes = folderSizeBytes(settings.assistantFolder);
-  const maxBytes = settings.maxStorageGB * BYTES_PER_GB;
   return {
     folder: settings.assistantFolder,
-    usedBytes,
-    usedGB: round2(usedBytes / BYTES_PER_GB),
-    maxStorageGB: settings.maxStorageGB,
-    percentUsed: maxBytes > 0 ? round2((usedBytes / maxBytes) * 100) : 0,
+    usedBytes: folderSizeBytes(settings.assistantFolder),
   };
 }
 

@@ -1,22 +1,22 @@
-// Muse desktop app — main process.
-// A standalone Windows shell for muse.ai: tray resident, global hotkey,
-// single instance, and the Local Bridge with permission-gated tools
-// (Phase 2).
+// Muse Bridge — main process.
+// A headless tray daemon: no main window, no chat shell (0.8.0).
+// It exists to serve the Local Bridge — permission-gated shell,
+// screen, file-scope, and dedicated-Chrome tools that the official
+// Muse app cannot run — reachable on loopback, and over Tailscale
+// when remote access is on. Settings and Bridge Activity windows
+// open on demand from the tray; a second launch opens Settings.
 'use strict';
 
-const { app, globalShortcut, ipcMain, dialog, desktopCapturer, screen, shell } = require('electron');
+const { app, ipcMain, dialog, desktopCapturer, screen } = require('electron');
 const os = require('os');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
-const { createMainWindow } = require('./mainWindow');
 const { createTray } = require('./tray');
-const { buildUserTasks, parseTaskArg, routeTaskArg } = require('./jumpList');
-const { sectionUrlForTask, navigateWindowToSection, chordForTask, sendChordWhenReady } = require('./museNav');
 const { restartApp, defaultLaunchExeViaWmi } = require('./restartApp');
 const { startBridgeSet, BRIDGE_PORT } = require('./bridge');
-const { getBridgeStatus } = require('./bridgeNetwork');
+const { getBridgeStatus, findTailscaleAddress, tailnetRebindAction } = require('./bridgeNetwork');
 const { probeTailscaleClient } = require('./tailscaleProbe');
 const { ensurePermissionsPolicy } = require('./permissions');
 const { ensureSettings, saveSettings } = require('./settings');
@@ -31,22 +31,29 @@ const { createChromeControl } = require('./chromeControl');
 const { createUpdater } = require('./updater');
 const { createPermissionPromptService } = require('./promptService');
 const { appendAuditLog } = require('./bridgeAudit');
-const { formatBytes, formatPercent } = require('./formatBytes');
+const { migrateUserData } = require('./userDataMigration');
+const { formatBytes } = require('./formatBytes');
 
-// Pin userData to %APPDATA%/Muse no matter how the package is named.
-app.setName('Muse');
-app.setPath('userData', path.join(app.getPath('appData'), 'Muse'));
+// Pin userData to %APPDATA%/Muse Bridge no matter how the package
+// is named. (Pre-0.8.0 builds pinned %APPDATA%/Muse; the first
+// 0.8.0 run migrates that folder's contents across — see
+// userDataMigration.js, invoked before anything reads userData.)
+app.setName('Muse Bridge');
+app.setPath('userData', path.join(app.getPath('appData'), 'Muse Bridge'));
 
-// Windows taskbar identity: grouping, jump lists and notifications key
-// off the AppUserModelID. Pin it to the packaged appId (ai.muse.desktop)
-// before any window is created, so the running app is always "Muse".
+// Windows taskbar identity: grouping and notifications key off the
+// AppUserModelID. Pin it to the packaged appId (ai.muse.desktop,
+// unchanged by the rename) before any window is created.
 if (process.platform === 'win32') {
   app.setAppUserModelId('ai.muse.desktop');
 }
 
-const HOTKEY = 'CommandOrControl+Alt+M'; // Ctrl+Alt+M on Windows
+// How often the tailnet listener is re-probed while remote access
+// is on (0.8.0 auto-rebind). 15 s keeps a Tailscale that comes up
+// after the app usable within seconds, at the cost of one
+// networkInterfaces() enumeration — no tasklist probe on this path.
+const TAILNET_REBIND_POLL_MS = 15_000;
 
-let mainWindow = null;
 let settingsWindow = null;
 let activityWindow = null;
 let trayHandle = null;
@@ -54,11 +61,12 @@ let bridgeSet = null;
 let bridgeDeps = null;
 let updater = null;
 let isQuitting = false;
-// The section URL the main window was created at on a Jump List
-// section-task cold start (0.5.6), consumed by openMuseSection so
-// the router does not navigate a window that is already loading
-// its destination.
-let coldStartSectionUrl = null;
+// The tailnet IPv4 the bridge listener is actually bound to right
+// now (null = loopback only). Set by onBridgeListen when the bind
+// succeeds, cleared whenever listeners restart — the auto-rebind
+// poll compares it against the address Tailscale currently offers.
+let boundTailnetAddress = null;
+let tailnetPollTimer = null;
 
 // Chrome control transport (0.7.0). chromeControl.js holds the
 // logic; these are the real OS pieces it injects. The DevTools
@@ -124,12 +132,13 @@ function connectDevToolsWebSocket(url) {
   });
 }
 
-// The bridge status for the settings window, computed fresh from the
-// live setting + current interfaces (pure logic in bridgeNetwork.js).
-// When remote access is on, the Tailscale client probes are gathered
-// too, so an unbound status can say why (not connected / not running /
-// not installed); probing costs a tasklist call, so it only happens in
-// that one case. Probes never affect which hosts get bound.
+// The bridge status for the settings window and tray, computed
+// fresh from the live setting + current interfaces (pure logic in
+// bridgeNetwork.js). When remote access is on, the Tailscale
+// client probes are gathered too, so an unbound status can say why
+// (not connected / not running / not installed); probing costs a
+// tasklist call, so it only happens in that one case. Probes never
+// affect which hosts get bound.
 function currentBridgeStatus() {
   const enabled = !!(context.settings && context.settings.bridgeRemoteAccess);
   return getBridgeStatus(
@@ -143,38 +152,99 @@ function currentBridgeStatus() {
 function onBridgeListen({ host, address, port }) {
   if (host === '127.0.0.1') return; // loopback bind is logged by bridge.js
   // A non-loopback bind is by construction the Tailscale address — the
-  // only other host bridgeHosts() ever produces. Never log the token.
+  // only other host the bind set ever produces. Never log the token.
+  boundTailnetAddress = address;
   console.log(`[bridge] remote access: Tailscale listener bound at http://${address}:${port} (X-Bridge-Token required)`);
   appendAuditLog(context.userDataPath, {
     ts: new Date().toISOString(),
     event: 'tailnet_listener_bound',
     address: `${address}:${port}`,
   });
+  refreshTrayMenu();
 }
 
-// (Re)bind the bridge listeners to match the remote-access setting:
-// loopback always; the Tailscale IPv4 too when the setting is on and a
-// Tailscale address exists. Toggling the setting calls this and applies
-// live — no relaunch needed.
+// (Re)bind the bridge listeners to match the remote-access setting
+// and the tailnet address Tailscale currently offers: loopback
+// always; the Tailscale IPv4 too when the setting is on and an
+// address exists. Called on toggle and by the auto-rebind poll —
+// applies live, no relaunch needed. Dropping a previously bound
+// tailnet listener is audited as tailnet_listener_unbound, the
+// pair to onBridgeListen's bound note.
 async function restartBridgeListeners() {
+  const previouslyBound = boundTailnetAddress;
   if (bridgeSet) {
     const previous = bridgeSet;
     bridgeSet = null;
+    boundTailnetAddress = null;
     await previous.closeAll();
   }
   if (!bridgeDeps) return;
-  const status = currentBridgeStatus();
+  const enabled = !!(context.settings && context.settings.bridgeRemoteAccess);
+  const tailnetAddress = enabled ? findTailscaleAddress(os.networkInterfaces()) : null;
   const hosts = ['127.0.0.1'];
-  if (status.mode === 'tailscale') hosts.push(status.address);
-  if (status.mode === 'tailscale-missing') {
+  if (tailnetAddress) hosts.push(tailnetAddress);
+  if (enabled && !tailnetAddress) {
     console.log('[bridge] remote access is on, but no Tailscale address was detected — loopback only');
   }
+  if (previouslyBound && previouslyBound !== tailnetAddress) {
+    console.log(`[bridge] remote access: Tailscale listener unbound (${previouslyBound}:${BRIDGE_PORT})`);
+    appendAuditLog(context.userDataPath, {
+      ts: new Date().toISOString(),
+      event: 'tailnet_listener_unbound',
+      address: `${previouslyBound}:${BRIDGE_PORT}`,
+    });
+  }
   bridgeSet = startBridgeSet({ ...bridgeDeps, hosts, port: BRIDGE_PORT, onListen: onBridgeListen });
+  refreshTrayMenu();
+}
+
+// Tailscale auto-rebind (0.8.0): while remote access is on, poll
+// for the tailnet address appearing, changing, or disappearing,
+// and rebind without an app restart. This fixes the standing
+// failure where the app started before Tailscale and stayed
+// loopback-only until restarted — with the status line claiming
+// the tailnet address the whole time. The decision is pure
+// (bridgeNetwork.tailnetRebindAction); this is just the timer and
+// the apply. A bind that fails (address vanished mid-race) leaves
+// boundTailnetAddress unset, so the next poll retries.
+function pollTailnetRebind() {
+  if (!bridgeDeps || isQuitting) return;
+  const enabled = !!(context.settings && context.settings.bridgeRemoteAccess);
+  const { action } = tailnetRebindAction(enabled, boundTailnetAddress, os.networkInterfaces());
+  if (action === 'none') return;
+  console.log(`[bridge] tailnet ${action}: rebinding listeners`);
+  restartBridgeListeners().catch((err) => {
+    console.error('[bridge] tailnet rebind failed:', err.message);
+  });
+}
+
+function startTailnetPoll() {
+  if (tailnetPollTimer) return;
+  tailnetPollTimer = setInterval(pollTailnetRebind, TAILNET_REBIND_POLL_MS);
+  if (tailnetPollTimer.unref) tailnetPollTimer.unref();
+}
+
+// Start at logon (0.8.0): the setting is the source of truth,
+// applied to the OS login item at startup and on toggle. Portable
+// runs must register the portable exe itself — process.execPath
+// inside a portable run is the temp extraction, which is gone by
+// next logon. Windows only; the daemon ships for Windows.
+function applyStartAtLogon(enabled) {
+  if (process.platform !== 'win32') return;
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: !!enabled,
+      path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath,
+    });
+    console.log(`[startup] start at logon ${enabled ? 'enabled' : 'disabled'}`);
+  } catch (err) {
+    console.error('[startup] could not set login item:', err.message);
+  }
 }
 
 // Shared state for the settings window / move engine / bridge. `settings`
 // is the live object: a successful folder move mutates it in place, so
-// storage accounting (and Phase 2 permission scoping) follow immediately.
+// permission scoping follows immediately.
 const context = {
   userDataPath: null,
   settings: null,
@@ -183,6 +253,7 @@ const context = {
   getSettingsWindow: () => settingsWindow,
   getBridgeStatus: () => currentBridgeStatus(),
   applyBridgeAccess: () => restartBridgeListeners(),
+  applyStartAtLogon: (enabled) => applyStartAtLogon(enabled),
   getUpdateState: () => (updater ? updater.getState() : null),
   checkForUpdates: () =>
     updater
@@ -226,18 +297,16 @@ function openActivityWindow() {
   });
 }
 
-// --- Tray menu state (0.5.4) -------------------------------------------------
+// --- Tray menu state ---------------------------------------------------------
 // The tray menu is rebuilt from a fresh snapshot whenever anything
-// it renders changes: window show/hide (here in wireWindow), the
-// remote-access setting (either surface — the shared settings path
-// calls context.refreshTrayMenu), bridge rebinds, and updater
-// state transitions (check start/settle, ready).
+// it renders changes: the remote-access setting (either surface —
+// the shared settings path calls context.refreshTrayMenu), bridge
+// rebinds, and updater state transitions.
 function trayMenuState() {
   const s = updater ? updater.getState() : null;
   return {
     version: app.getVersion(),
     bridgeStatusLabel: currentBridgeStatus().label,
-    windowVisible: !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
     remoteAccess: !!(context.settings && context.settings.bridgeRemoteAccess),
     updateState: s ? s.state : 'idle',
     pendingVersion: s ? s.pendingVersion : null,
@@ -246,16 +315,6 @@ function trayMenuState() {
 
 function refreshTrayMenu() {
   if (trayHandle) trayHandle.refreshMenu();
-}
-
-// "Open Assistant Folder" (Jump List task): the folder root in
-// Explorer — Workspace and Shared live directly inside it.
-function openAssistantFolder() {
-  const folder = context.settings && context.settings.assistantFolder;
-  if (!folder) return;
-  shell.openPath(folder).then((error) => {
-    if (error) console.error('[shell] could not open the assistant folder:', error);
-  });
 }
 
 // The tray's updates item, idle family: run a check and keep the
@@ -292,11 +351,12 @@ function trayToggleRemoteAccess(enabled) {
   });
 }
 
-// "Restart Muse": portable runs relaunch the portable exe via
-// WMI (outside the stub's process tree — see restartApp.js), other
-// runs via app.relaunch(); a WMI failure falls back to relaunch.
-// Either way this instance then quits through the normal path.
-function restartMuse() {
+// "Restart Muse Bridge": portable runs relaunch the portable exe
+// via WMI (outside the stub's process tree — see restartApp.js),
+// other runs via app.relaunch(); a WMI failure falls back to
+// relaunch. Either way this instance then quits through the
+// normal path.
+function restartBridge() {
   const { via } = restartApp({
     portableExePath: process.env.PORTABLE_EXECUTABLE_FILE || null,
     launchViaWmi: defaultLaunchExeViaWmi,
@@ -304,85 +364,6 @@ function restartMuse() {
     quit: quitApp,
   });
   console.log(`[restart] next instance launched via ${via}`);
-}
-
-// A Jump List Muse section task (0.5.6: Ideas/Goals/Library/
-// Feed): the main window is the destination. Show + focus it, then
-// navigate — unless this is the cold start that created the window
-// directly at the section URL, in which case it is already loading
-// the right page and a second navigation would only restart it.
-function openMuseSection(task) {
-  const alreadyRequested = coldStartSectionUrl;
-  coldStartSectionUrl = null;
-  showWindow();
-  navigateWindowToSection(mainWindow, task, alreadyRequested);
-}
-
-// A Jump List Muse overlay task (0.5.6: Search / Settings): the
-// overlays have no URL — they open with Muse's own global chords
-// (Ctrl+K / Ctrl+,). Show + focus the window and send the chord as
-// input events once the page has loaded; sendChordWhenReady skips
-// (and logs) rather than firing blind if the load never finishes.
-// No navigation: the chords are app-global in Muse and land on
-// whatever muse.ai page is showing.
-function openMuseChord(task) {
-  const chord = chordForTask(task);
-  if (!chord) return;
-  showWindow();
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  sendChordWhenReady({
-    webContents: mainWindow.webContents,
-    chord,
-    log: (message) => console.log(message),
-  }).catch((err) => console.error('[muse-nav] chord failed:', err.message));
-}
-
-// The Jump List tasks' destination callbacks (all hoisted
-// function declarations in this module). Since 0.5.4's split the
-// tray menu carries none of these — destinations are launcher-only.
-const taskActions = {
-  onOpenSettings: openSettingsWindow,
-  onOpenAssistantFolder: openAssistantFolder,
-  onOpenActivity: openActivityWindow,
-  onOpenMuseSection: openMuseSection,
-  onMuseChord: openMuseChord,
-};
-
-function wireWindow(win) {
-  // Closing the window hides it to the tray instead of quitting;
-  // Quit lives in the tray menu.
-  win.on('close', (event) => {
-    if (!isQuitting) {
-      event.preventDefault();
-      win.hide();
-    }
-  });
-  // The tray menu's toggle item labels itself from the window's
-  // visibility — keep it true as the window comes and goes.
-  win.on('show', () => refreshTrayMenu());
-  win.on('hide', () => refreshTrayMenu());
-  win.on('closed', () => {
-    if (mainWindow === win) mainWindow = null;
-  });
-}
-
-function showWindow() {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    mainWindow = createMainWindow(app.getPath('userData'));
-    wireWindow(mainWindow);
-    return;
-  }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
-}
-
-function toggleWindow() {
-  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
-    showWindow();
-  } else {
-    mainWindow.hide();
-  }
 }
 
 function quitApp() {
@@ -393,18 +374,18 @@ function quitApp() {
 // The updater's only prompt (0.5.0): a verified download is ready.
 // Portable runs apply it by self-swap ("Restart to update");
 // installed runs apply it by launching the verified installer
-// (0.6.2, "Install update" — Muse closes and the Setup swaps the
-// build in place). A run with neither path gets the one-line reason
-// instead of an action. "Later" keeps the verified file and the
-// offer comes back on the next launch's check.
+// (0.6.2, "Install update" — the app closes and the Setup swaps
+// the build in place). A run with neither path gets the one-line
+// reason instead of an action. "Later" keeps the verified file
+// and the offer comes back on the next launch's check.
 let updatePromptOpen = false;
 function showUpdatePrompt(info) {
   if (updatePromptOpen) return;
   updatePromptOpen = true;
   const options = {
     type: 'info',
-    title: 'Muse',
-    message: `Muse ${info.version} is ready`,
+    title: 'Muse Bridge',
+    message: `Muse Bridge ${info.version} is ready`,
   };
   const actionable = Boolean(info.canApply || info.canInstall);
   if (info.canApply) {
@@ -415,7 +396,7 @@ function showUpdatePrompt(info) {
     options.buttons = ['Install update', 'Later'];
     options.defaultId = 0;
     options.cancelId = 1;
-    options.detail = 'Muse will close and the verified installer will update it in place.';
+    options.detail = 'Muse Bridge will close and the verified installer will update it in place.';
   } else {
     options.buttons = ['OK'];
     options.detail = 'Updates can only be applied from the portable build.';
@@ -434,24 +415,22 @@ function showUpdatePrompt(info) {
 // First-run assistant-folder picker. This is the fallback for installs
 // that didn't come through the NSIS installer (which asks during setup
 // and hands the choice over via assistant-folder.txt): on a true first
-// run with no installer choice, ask once here. Later changes go through
-// the settings window (tray -> Assistant Folder & Storage).
+// run with no installer choice and nothing migrated, ask once here.
+// Later changes go through the settings window (tray -> Settings).
 async function maybePromptForAssistantFolder(userDataPath, settings) {
   const { response } = await dialog.showMessageBox({
     type: 'question',
     buttons: ['Choose location…', 'Use default'],
     defaultId: 1,
     cancelId: 1,
-    title: 'Muse — Assistant Folder',
+    title: 'Muse Bridge — Assistant Folder',
     message: 'Where should the Muse folder live?',
     detail:
-      'The assistant folder is Muse\'s home turf on this PC: its Workspace ' +
-      'and the files you share with it (in Shared) live there, and the ' +
-      'storage cap applies to it. Pick a location and a folder named ' +
-      '"Muse" will be created there for you.' +
+      'The assistant folder is the Bridge\'s home turf on this PC: its Workspace ' +
+      'and the files you share with it (in Shared) live there. Pick a location ' +
+      'and a folder named "Muse" will be created there for you.' +
       `\n\nDefault: ${settings.assistantFolder}` +
-      '\n\nYou can move it later from the tray menu ' +
-      '(Assistant Folder & Storage).',
+      '\n\nYou can move it later from the tray menu (Settings).',
   });
   if (response !== 0) return;
   const picked = await dialog.showOpenDialog({
@@ -472,16 +451,28 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on('second-instance', (_event, argv) => {
-    // A Jump List task launch arrives here as the second instance's
-    // argv (the lock keeps it from ever becoming its own instance):
-    // route the task; anything else is a plain re-launch → focus.
-    if (!routeTaskArg(argv, taskActions)) showWindow();
+  // A second launch opens Settings — the daemon's one configuration
+  // surface (0.8.0; there is no main window to focus).
+  app.on('second-instance', () => {
+    openSettingsWindow();
   });
 
   app.whenReady().then(async () => {
     const userDataPath = app.getPath('userData');
     context.userDataPath = userDataPath;
+
+    // 0.8.0 rename migration, before anything reads userData:
+    // copy settings / permissions / token / audit log / chrome
+    // profile across from the pre-rename %APPDATA%\Muse folder.
+    // Copy-only and missing-only — see userDataMigration.js.
+    const migration = migrateUserData(path.join(app.getPath('appData'), 'Muse'), userDataPath);
+    if (migration.copied.length > 0) {
+      console.log(`[migration] copied from previous userData: ${migration.copied.join(', ')}`);
+    }
+    for (const failure of migration.failed) {
+      console.error(`[migration] could not copy ${failure.name}: ${failure.error}`);
+    }
+
     ensurePermissionsPolicy(userDataPath);
 
     const ensured = ensureSettings(userDataPath);
@@ -493,18 +484,19 @@ if (!gotSingleInstanceLock) {
     try {
       ensureAssistantFolder(settings);
       const info = getStorageInfo(settings);
-      console.log(
-        `[assistant-folder] ${info.folder} — ${formatBytes(info.usedBytes)} used of ` +
-          `${info.maxStorageGB} GB cap (${formatPercent(info.usedBytes, info.maxStorageGB * 1024 ** 3)})`,
-      );
+      console.log(`[assistant-folder] ${info.folder} — ${formatBytes(info.usedBytes)} used`);
     } catch (err) {
       console.error('[assistant-folder] setup failed:', err.message);
     }
 
+    // Start at logon: apply the setting (default on) so the login
+    // item always matches it, including the first 0.8.0 run.
+    applyStartAtLogon(settings.startAtLogon !== false);
+
     registerSettingsHandlers(ipcMain, context);
     registerActivityHandlers(() => context.userDataPath);
 
-    // Phase 2: bridge token, PC-side permission prompts, and the tool
+    // Bridge token, PC-side permission prompts, and the tool
     // dispatcher that gates every /rpc call through permissions.json.
     const bridgeToken = ensureBridgeToken(userDataPath);
     const promptService = createPermissionPromptService();
@@ -592,6 +584,7 @@ if (!gotSingleInstanceLock) {
         }),
     };
     await restartBridgeListeners();
+    startTailnetPoll();
 
     // 0.5.0: the in-app updater (GitHub Releases; downloads verified
     // against SHA256SUMS.txt AND the pinned Muse Desktop signing
@@ -629,54 +622,21 @@ if (!gotSingleInstanceLock) {
       if (launchCheckTimer.unref) launchCheckTimer.unref();
     }
 
-    // A cold launch carrying a Jump List task (--task=…) starts
-    // tray-resident: the main window is created hidden and only
-    // the task's own surface appears (settings/activity windows;
-    // open-folder shows nothing of its own). The exception is a
-    // Muse section task (0.5.6): there the main window IS the
-    // destination, so it is created shown, directly at the
-    // section URL, and openMuseSection (routed below) leaves the
-    // in-flight load alone via coldStartSectionUrl. The overlay
-    // (chord) tasks keep the hidden start — their action shows
-    // the window itself.
-    const startupTask = parseTaskArg(process.argv);
-    const startupSectionUrl = startupTask ? sectionUrlForTask(startupTask) : null;
-    coldStartSectionUrl = startupSectionUrl;
-    mainWindow = createMainWindow(app.getPath('userData'), {
-      show: !startupTask || !!startupSectionUrl,
-      url: startupSectionUrl || undefined,
-    });
-    wireWindow(mainWindow);
-
+    // Tray-resident from cold start: no window opens. Settings and
+    // Bridge Activity are on demand from the tray menu.
     trayHandle = createTray({
-      onToggle: toggleWindow,
+      onOpenActivity: openActivityWindow,
+      onOpenSettings: openSettingsWindow,
       onToggleRemoteAccess: trayToggleRemoteAccess,
       onCheckForUpdates: trayCheckForUpdates,
       onRestartUpdate: trayRestartToUpdate,
-      onRestart: restartMuse,
+      onRestart: restartBridge,
       onQuit: quitApp,
       getMenuState: trayMenuState,
     });
+    refreshTrayMenu();
 
-    // Jump List tasks (Windows): the nine destination commands
-    // ride the app icon's taskbar menu; each launches with
-    // --task=<name>, routed above on cold start and via
-    // second-instance afterwards. The tasks borrow the running
-    // exe's icon (the stamped logo).
-    if (process.platform === 'win32') {
-      const exePath = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
-      try {
-        app.setUserTasks(buildUserTasks(exePath));
-      } catch (err) {
-        console.error('[jump-list] setUserTasks failed:', err.message);
-      }
-    }
-    if (startupTask) routeTaskArg(process.argv, taskActions);
-
-    const hotkeyOk = globalShortcut.register(HOTKEY, toggleWindow);
-    console.log(`[hotkey] ${HOTKEY} ${hotkeyOk ? 'registered' : 'FAILED to register'}`);
-
-    app.on('activate', showWindow); // macOS nicety; harmless on Windows
+    app.on('activate', openSettingsWindow); // macOS nicety; harmless on Windows
   });
 }
 
@@ -685,9 +645,10 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
-  globalShortcut.unregisterAll();
+  if (tailnetPollTimer) clearInterval(tailnetPollTimer);
   if (bridgeSet) bridgeSet.closeAll();
 });
 
-// The app is tray-resident: an empty window list is a normal state.
+// The daemon is tray-resident: an empty window list is the normal
+// state, and closing Settings/Activity never quits it.
 app.on('window-all-closed', () => {});

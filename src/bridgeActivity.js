@@ -47,8 +47,10 @@ function formatLocalTime(ts) {
 }
 
 // A one-line human summary of what was called. Phrasing follows the rpc
-// layer's prompt descriptions where they exist ("Launch: …",
-// "Kill process pid …", "List running processes").
+// layer's prompt descriptions where they exist. Cases for methods
+// removed in 0.8.0 (fs.mkdir / fs.delete / fs.move / app.launch /
+// process.*) stay: the audit log is history, and old lines must keep
+// rendering in plain language.
 function describeEntry(entry) {
   const params = entry.params && typeof entry.params === 'object' ? entry.params : {};
   switch (entry.method) {
@@ -112,6 +114,9 @@ function describeEntry(entry) {
       if (entry.event === 'tailnet_listener_bound') {
         return `Remote access: Tailscale listener bound (${entry.address ?? ''})`;
       }
+      if (entry.event === 'tailnet_listener_unbound') {
+        return `Remote access: Tailscale listener unbound (${entry.address ?? ''})`;
+      }
       if (entry.event === 'update_rejected') {
         return `Update rejected: ${entry.version ?? ''}`.trim();
       }
@@ -132,6 +137,8 @@ function decisionText(entry) {
   switch (entry.decision) {
     case 'allow':
       return 'allowed by policy';
+    case 'allowlist':
+      return 'allowed (remembered)';
     case 'ask-granted':
       return 'allowed';
     case 'ask-denied':

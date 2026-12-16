@@ -88,6 +88,18 @@
 // folder into its own subtree), the Activity descriptions, and the
 // policy default: a stored permissions.json with no fs.delete /
 // fs.move keys behaves as "ask" for them, never allow, never crash.
+// 0.8.0 coverage (the Bridge-daemon subtraction): the method set is
+// exactly 16 and the six removed methods are unknown_method; stale
+// capability keys in an older permissions.json are ignored;
+// validateCapabilitySetting (never-allow cannot be set to allow);
+// the tailnet auto-rebind decision matrix; userData migration
+// (copy-missing-only, never overwrite, old folder untouched);
+// startAtLogon default + maxStorageGB dropped from settings; the
+// daemon tray menu; and main-process wiring contracts (migration
+// before settings load, login item, rebind poll, second launch
+// opens Settings, no chat-shell modules). Tests for removed
+// features were deleted with them; Activity descriptions for
+// removed methods stay covered as historical log lines.
 // Run: npm test
 'use strict';
 
@@ -108,6 +120,8 @@ const {
   isShellCommandAllowed,
   addChromeEvalCommand,
   isChromeEvalAllowed,
+  CAPABILITIES,
+  validateCapabilitySetting,
 } = require('../src/permissions');
 const {
   ScreenCaptureError,
@@ -142,7 +156,8 @@ const {
 } = require('../src/bridgeActivity');
 const { ensureBridgeToken, tokenMatches } = require('../src/bridgeAuth');
 const { startBridge, startBridgeSet } = require('../src/bridge');
-const { findTailscaleAddress, hasTailscaleAdapter, getBridgeStatus, isTailscaleIPv4 } = require('../src/bridgeNetwork');
+const { findTailscaleAddress, hasTailscaleAdapter, getBridgeStatus, isTailscaleIPv4, tailnetRebindAction } = require('../src/bridgeNetwork');
+const { migrateUserData } = require('../src/userDataMigration');
 const { tasklistMentionsTailscale } = require('../src/tailscaleProbe');
 const {
   ensureSettings,
@@ -151,17 +166,6 @@ const {
   REMOVED_SETTINGS_KEYS,
 } = require('../src/settings');
 const { buildTrayMenuTemplate } = require('../src/tray');
-const { TASK_DEFINITIONS, TASK_ACTIONS, buildUserTasks, parseTaskArg, routeTaskArg } = require('../src/jumpList');
-const {
-  SECTION_URLS,
-  sectionUrlForTask,
-  navigateWindowToSection,
-  CHORDS,
-  chordForTask,
-  chordInputEvents,
-  CHORD_LOAD_TIMEOUT_MS,
-  sendChordWhenReady,
-} = require('../src/museNav');
 const { restartApp, exeCommandLine } = require('../src/restartApp');
 const {
   getStorageInfo,
@@ -213,7 +217,7 @@ function test(name, fn) {
 
 // A fresh environment: temp userData + assistant folder + an "outside"
 // folder, with the given capability modes written to permissions.json.
-function makeEnv(capabilities = {}, { maxStorageGB = 10 } = {}) {
+function makeEnv(capabilities = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-p2-'));
   const userDataPath = path.join(root, 'userData');
   const assistantFolder = path.join(root, 'assistant');
@@ -228,15 +232,12 @@ function makeEnv(capabilities = {}, { maxStorageGB = 10 } = {}) {
       'fs.read': 'allow',
       'fs.write': 'allow',
       'fs.list': 'allow',
-      'app.launch': 'allow',
-      'process.list': 'allow',
-      'process.kill': 'allow',
       ...capabilities,
     },
     approvedFolders: [],
   };
   fs.writeFileSync(path.join(userDataPath, 'permissions.json'), JSON.stringify(policy, null, 2));
-  const settings = { assistantFolder, maxStorageGB };
+  const settings = { assistantFolder };
   return {
     root,
     userDataPath,
@@ -315,15 +316,12 @@ test('policy allow: fs.write / fs.read / fs.list roundtrip', async () => {
   assert.strictEqual(list.entries[0].size, 12);
 });
 
-test('fs.write creates parent dirs inside scope; fs.mkdir works', async () => {
+test('fs.write creates parent dirs inside scope', async () => {
   const env = makeEnv();
   const rpc = makeHandler(env);
   const nested = path.join(env.assistantFolder, 'shared', 'a', 'b', 'deep.txt');
   await rpc('fs.write', { path: nested, content: 'deep' });
   assert.strictEqual(fs.readFileSync(nested, 'utf8'), 'deep');
-  const dir = path.join(env.assistantFolder, 'shared', 'made');
-  await rpc('fs.mkdir', { path: dir });
-  assert.ok(fs.statSync(dir).isDirectory());
 });
 
 test('policy deny: refuses without executing', async () => {
@@ -434,17 +432,6 @@ test('scope: approvedFolders entry makes an outside path readable', async () => 
   assert.strictEqual(read.content, 'approved');
 });
 
-test('storage cap: fs.write into the assistant folder refuses past maxStorageGB', async () => {
-  const env = makeEnv({}, { maxStorageGB: 1e-6 }); // ~1073 bytes
-  const rpc = makeHandler(env);
-  const big = path.join(env.assistantFolder, 'workspace', 'big.txt');
-  await expectRpcError(rpc('fs.write', { path: big, content: 'x'.repeat(2000) }), 'storage_cap');
-  assert.ok(!fs.existsSync(big));
-  const small = path.join(env.assistantFolder, 'workspace', 'small.txt');
-  await rpc('fs.write', { path: small, content: 'x'.repeat(500) });
-  assert.ok(fs.existsSync(small));
-});
-
 test('moving state: fs tools refuse while a folder move is in progress', async () => {
   const env = makeEnv();
   const rpc = makeHandler(env, { isMoving: () => true });
@@ -460,52 +447,9 @@ test('fs.read: files over 1 MB are refused', async () => {
   await expectRpcError(rpc('fs.read', { path: big }), 'too_large');
 });
 
-test('app.launch: gated, and the launcher receives the target', async () => {
-  const env = makeEnv({ 'app.launch': 'ask' });
-  const launched = [];
-  const rpc = makeHandler(env, {
-    prompt: async () => ({ allowed: true }),
-    launchApp: async (target) => {
-      launched.push(target);
-      return { launched: target };
-    },
-  });
-  const result = await rpc('app.launch', { target: 'notepad.exe' });
-  assert.deepStrictEqual(launched, ['notepad.exe']);
-  assert.strictEqual(result.launched, 'notepad.exe');
-});
-
-test('process.list: returns the injected process list', async () => {
-  const env = makeEnv();
-  const rpc = makeHandler(env, {
-    listProcesses: async () => ({ processes: [{ name: 'muse.exe', pid: 42, memoryBytes: 2048 }] }),
-  });
-  const result = await rpc('process.list', {});
-  assert.strictEqual(result.processes[0].pid, 42);
-});
-
-test('process.kill: actually terminates a spawned process', async () => {
-  const env = makeEnv();
-  const rpc = makeHandler(env);
-  const child = spawn('sleep', ['60'], { stdio: 'ignore' });
-  const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
-  try {
-    const result = await rpc('process.kill', { pid: child.pid });
-    assert.strictEqual(result.pid, child.pid);
-    const outcome = await Promise.race([
-      exited,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('child did not exit in time')), 5000)),
-    ]);
-    assert.ok(outcome.signal === 'SIGTERM' || outcome.code !== null);
-  } finally {
-    if (child.exitCode === null) child.kill('SIGKILL');
-  }
-});
-
 test('unknown method: clean error', async () => {
   const env = makeEnv();
   const rpc = makeHandler(env);
-  // (Was fs.delete until 0.5.9 made it a real method.)
   await expectRpcError(rpc('no.such.method', { path: env.assistantFolder }), 'unknown_method');
 });
 
@@ -769,7 +713,7 @@ test('0.2.1 startup: ensureAssistantFolder normalizes a 0.2.0-style folder in pl
   const folder = path.join(root, 'Desktop', 'Muse');
   fs.mkdirSync(path.join(folder, 'workspace'), { recursive: true });
   fs.mkdirSync(path.join(folder, 'shared'), { recursive: true });
-  ensureAssistantFolder({ assistantFolder: folder, maxStorageGB: 10 });
+  ensureAssistantFolder({ assistantFolder: folder });
   assert.ok(fs.statSync(path.join(folder, 'Workspace')).isDirectory());
   assert.ok(fs.statSync(path.join(folder, 'Shared')).isDirectory());
   if (CASE_SENSITIVE_FS) {
@@ -999,7 +943,8 @@ test('0.3.0 settings: bridgeRemoteAccess defaults to false and persists', () => 
   );
   const upgraded = ensureSettings(userDataPath);
   assert.strictEqual(upgraded.values.bridgeRemoteAccess, false);
-  assert.strictEqual(upgraded.values.maxStorageGB, 5); // existing values kept
+  // maxStorageGB left with the storage cap in 0.8.0: dropped, not kept.
+  assert.ok(!('maxStorageGB' in upgraded.values), 'the removed cap key is dropped on load');
 
   // …and an explicit true survives the round trip.
   fs.writeFileSync(
@@ -2048,11 +1993,11 @@ test('0.6.2 settings: an installer hand-off never moves the folder on an existin
   try {
     fs.writeFileSync(
       path.join(dir, 'settings.json'),
-      JSON.stringify({ assistantFolder: 'E:\\Kris\\Desktop\\Muse', maxStorageGB: 10 }),
+      JSON.stringify({ assistantFolder: 'E:\\Some One\\Desktop\\Muse', maxStorageGB: 10 }),
     );
     fs.writeFileSync(path.join(dir, 'assistant-folder.txt'), 'C:\\Users\\you\\Muse');
     const loaded = ensureSettings(dir);
-    assert.strictEqual(loaded.values.assistantFolder, 'E:\\Kris\\Desktop\\Muse', 'the saved folder stands');
+    assert.strictEqual(loaded.values.assistantFolder, 'E:\\Some One\\Desktop\\Muse', 'the saved folder stands');
     assert.strictEqual(loaded.fromInstaller, false);
     assert.strictEqual(fs.existsSync(path.join(dir, 'assistant-folder.txt')), false, 'the stale hand-off is removed');
   } finally {
@@ -3304,7 +3249,7 @@ function settingsTmpDir() {
 
 test('0.5.5 tray: fresh settings carry no trayLeftClick key anywhere', () => {
   assert.ok(!('trayLeftClick' in SETTINGS_DEFAULTS), 'the default is gone');
-  assert.deepStrictEqual(REMOVED_SETTINGS_KEYS, ['trayLeftClick'], 'the key is on the removed list');
+  assert.ok(REMOVED_SETTINGS_KEYS.includes('trayLeftClick'), 'the key is on the removed list');
   const dir = settingsTmpDir();
   try {
     const fresh = ensureSettings(dir);
@@ -3345,7 +3290,7 @@ test('0.5.5 tray: a legacy trayLeftClick in settings.json loads cleanly and is d
   }
 });
 
-test('0.5.5 tray: the setting surface is gone and the click binds the toggle directly', () => {
+test('0.5.5/0.8.0 tray: the setting surface is gone and the click opens Settings', () => {
   const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
   const handlers = read('src/settingsHandlers.js');
   assert.ok(!handlers.includes('settings:set-tray-left-click'), 'the IPC handler is removed');
@@ -3361,20 +3306,19 @@ test('0.5.5 tray: the setting surface is gone and the click binds the toggle dir
   assert.ok(!tray.includes('trayLeftClickTarget'), 'the dispatch helper is removed');
   assert.ok(!tray.includes('getTrayLeftClick'), 'the tray reads no setting at click time');
   assert.ok(
-    tray.includes("tray.on('click', onToggle)"),
-    'left-click binds the window toggle directly — the pre-0.5.3 behavior',
+    tray.includes("tray.on('click', onOpenSettings)"),
+    'left-click opens Settings — the daemon has no window to toggle (0.8.0)',
   );
   const main = read('src/main.js');
   assert.ok(!main.includes('getTrayLeftClick'), 'main passes no tray-left-click dep');
 });
 
-// --- 0.5.4: tray menu v2 + Jump List tasks + Restart Muse -------------------
+// --- 0.5.4/0.8.0: tray menu + Restart ---------------------------------------
 
 function trayMenuStateFixture(overrides = {}) {
   return {
-    version: '0.5.4',
+    version: '0.8.0',
     bridgeStatusLabel: 'Bridge: this PC only',
-    windowVisible: true,
     remoteAccess: false,
     updateState: 'idle',
     pendingVersion: null,
@@ -3387,9 +3331,7 @@ function trayActionsFixture() {
   const record = (name) => () => calls.push(name);
   return {
     calls,
-    onToggle: record('toggle'),
     onOpenSettings: record('settings'),
-    onOpenAssistantFolder: record('open-folder'),
     onOpenActivity: record('activity'),
     onToggleRemoteAccess: (value) => calls.push(['remote', value]),
     onCheckForUpdates: record('check'),
@@ -3401,24 +3343,22 @@ function trayActionsFixture() {
 
 const menuLabels = (template) => template.map((item) => (item.type === 'separator' ? '|' : item.label));
 
-test('0.5.4 tray menu: cockpit-only order, disabled status lines, click wiring, destinations absent', () => {
+test('0.8.0 tray menu: daemon order, disabled status lines, click wiring', () => {
   const actions = trayActionsFixture();
   const t = buildTrayMenuTemplate(trayMenuStateFixture(), actions);
   assert.deepStrictEqual(menuLabels(t), [
-    'Muse 0.5.4',
+    'Muse Bridge 0.8.0',
     'Bridge: this PC only',
     '|',
-    'Hide Muse',
     'Remote Access',
     '|',
+    'Bridge Activity…',
+    'Settings…',
+    '|',
     'Check for Updates…',
-    'Restart Muse',
+    'Restart Muse Bridge',
     'Quit',
   ]);
-  // The zero-overlap split: destinations live on the Jump List only.
-  for (const destination of ['Assistant Folder & Storage…', 'Open Assistant Folder', 'Bridge Activity…']) {
-    assert.ok(!menuLabels(t).includes(destination), `the tray menu has no “${destination}” item`);
-  }
   assert.strictEqual(t[0].enabled, false, 'the version line is a status line, not a button');
   assert.strictEqual(t[1].enabled, false, 'the bridge line is a status line, not a button');
   // The bridge line is whatever the shared status logic produced —
@@ -3428,24 +3368,19 @@ test('0.5.4 tray menu: cockpit-only order, disabled status lines, click wiring, 
     actions,
   );
   assert.strictEqual(ts[1].label, 'Bridge: Tailscale — 100.64.0.5:47631');
-  t[3].click();
-  t[7].click();
-  t[8].click();
-  assert.deepStrictEqual(actions.calls, ['toggle', 'restart', 'quit']);
-});
-
-test('0.5.4 tray menu: the toggle label flips with window visibility', () => {
-  const actions = trayActionsFixture();
-  assert.strictEqual(buildTrayMenuTemplate(trayMenuStateFixture({ windowVisible: true }), actions)[3].label, 'Hide Muse');
-  assert.strictEqual(buildTrayMenuTemplate(trayMenuStateFixture({ windowVisible: false }), actions)[3].label, 'Show Muse');
+  t[5].click();
+  t[6].click();
+  t[9].click();
+  t[10].click();
+  assert.deepStrictEqual(actions.calls, ['activity', 'settings', 'restart', 'quit']);
 });
 
 test('0.5.4 tray menu: Remote Access checkbox mirrors the setting and passes the new state through', () => {
   const actions = trayActionsFixture();
-  const off = buildTrayMenuTemplate(trayMenuStateFixture({ remoteAccess: false }), actions)[4];
+  const off = buildTrayMenuTemplate(trayMenuStateFixture({ remoteAccess: false }), actions)[3];
   assert.strictEqual(off.type, 'checkbox');
   assert.strictEqual(off.checked, false);
-  const on = buildTrayMenuTemplate(trayMenuStateFixture({ remoteAccess: true }), actions)[4];
+  const on = buildTrayMenuTemplate(trayMenuStateFixture({ remoteAccess: true }), actions)[3];
   assert.strictEqual(on.checked, true);
   // Electron flips `checked` before the click fires; the template
   // handler forwards exactly that new state to the settings path.
@@ -3456,21 +3391,21 @@ test('0.5.4 tray menu: Remote Access checkbox mirrors the setting and passes the
 
 test('0.5.4 tray menu: the updates item across idle / checking / ready / error', () => {
   const actions = trayActionsFixture();
-  const idle = buildTrayMenuTemplate(trayMenuStateFixture({ updateState: 'idle' }), actions)[6];
+  const idle = buildTrayMenuTemplate(trayMenuStateFixture({ updateState: 'idle' }), actions)[8];
   assert.strictEqual(idle.label, 'Check for Updates…');
   idle.click();
-  const upToDate = buildTrayMenuTemplate(trayMenuStateFixture({ updateState: 'up-to-date' }), actions)[6];
+  const upToDate = buildTrayMenuTemplate(trayMenuStateFixture({ updateState: 'up-to-date' }), actions)[8];
   assert.strictEqual(upToDate.label, 'Check for Updates…');
-  const failed = buildTrayMenuTemplate(trayMenuStateFixture({ updateState: 'error' }), actions)[6];
+  const failed = buildTrayMenuTemplate(trayMenuStateFixture({ updateState: 'error' }), actions)[8];
   assert.strictEqual(failed.label, 'Check for Updates…', 'a failed check lands back on Check for Updates');
-  const checking = buildTrayMenuTemplate(trayMenuStateFixture({ updateState: 'checking' }), actions)[6];
+  const checking = buildTrayMenuTemplate(trayMenuStateFixture({ updateState: 'checking' }), actions)[8];
   assert.strictEqual(checking.label, 'Checking…');
   assert.strictEqual(checking.enabled, false);
   assert.strictEqual(checking.click, undefined, 'no action while a check runs');
   const ready = buildTrayMenuTemplate(
     trayMenuStateFixture({ updateState: 'ready', pendingVersion: '0.5.5' }),
     actions,
-  )[6];
+  )[8];
   assert.strictEqual(ready.label, 'Restart to Update to 0.5.5…');
   ready.click();
   // The ready item routes to the prompt flow (onRestartUpdate) —
@@ -3478,79 +3413,21 @@ test('0.5.4 tray menu: the updates item across idle / checking / ready / error',
   assert.deepStrictEqual(actions.calls, ['check', 'restart-update']);
 });
 
-test('0.5.4 wiring: menu rebuild triggers and the shared settings path', () => {
+test('0.5.4/0.8.0 wiring: menu rebuild triggers and the shared settings path', () => {
   const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
   // Normalized to LF: a Windows checkout may carry CRLF line endings,
   // and the multi-line include below must not depend on them.
   const main = read('src/main.js').replace(/\r\n/g, '\n');
-  assert.ok(main.includes("win.on('show', () => refreshTrayMenu())"), 'rebuild when the window shows');
-  assert.ok(main.includes("win.on('hide', () => refreshTrayMenu())"), 'rebuild when the window hides');
   assert.ok(main.includes('getMenuState: trayMenuState'), 'the tray builds from trayMenuState');
   assert.ok(main.includes('currentBridgeStatus().label'), 'the menu bridge line reuses the settings status logic');
   assert.ok(main.includes('setRemoteAccess(context, enabled)'), 'the tray checkbox runs the shared settings path');
   assert.ok(main.includes('refreshTrayMenu();\n        showUpdatePrompt(info);'), 'rebuild when an update becomes ready');
+  assert.ok(main.includes('onOpenActivity: openActivityWindow'), 'the tray opens Bridge Activity');
+  assert.ok(main.includes('onOpenSettings: openSettingsWindow'), 'the tray opens Settings');
   const handlers = read('src/settingsHandlers.js');
   assert.ok(handlers.includes('async function setRemoteAccess(context, enabled)'), 'one shared remote-access implementation exists');
   assert.ok(handlers.includes('await setRemoteAccess(context, enabled);'), 'the settings-window toggle delegates to it');
   assert.ok(handlers.includes('context.refreshTrayMenu()'), 'the shared path refreshes the tray menu after a toggle');
-});
-
-test('0.5.4 jump list: the original three definitions lead the list — titles, --task args, exe icon; no check-updates', () => {
-  const exe = 'C:\\Tools\\Muse\\Muse-Portable.exe';
-  const tasks = buildUserTasks(exe);
-  // 0.5.6 appended the six Muse section tasks after these three;
-  // the original trio's order, titles and args are unchanged.
-  assert.deepStrictEqual(
-    tasks.slice(0, 3).map((t) => t.title),
-    ['Open Assistant Folder', 'Assistant Folder & Storage…', 'Bridge Activity…'],
-  );
-  assert.deepStrictEqual(
-    tasks.slice(0, 3).map((t) => t.arguments),
-    ['--task=open-folder', '--task=settings', '--task=activity'],
-  );
-  // Update-checking belongs to the running app, not the launcher.
-  assert.ok(!TASK_DEFINITIONS.some((d) => d.task === 'check-updates'), 'no Check for Updates task');
-  assert.ok(!tasks.some((t) => t.title === 'Check for Updates…'), 'no Check for Updates title');
-  for (const t of tasks) {
-    assert.strictEqual(t.program, exe);
-    assert.strictEqual(t.iconPath, exe, 'the task borrows the exe icon');
-    assert.strictEqual(t.iconIndex, 0);
-  }
-});
-
-test('0.5.4 jump list: the argv router maps each task and ignores unknown/absent ones', () => {
-  const calls = [];
-  const actions = {
-    onOpenSettings: () => calls.push('settings'),
-    onOpenAssistantFolder: () => calls.push('open-folder'),
-    onOpenActivity: () => calls.push('activity'),
-    onCheckForUpdates: () => calls.push('check-updates'),
-  };
-  const exe = 'C:\\Tools\\Muse\\Muse-Portable.exe';
-  assert.strictEqual(routeTaskArg([exe, '--task=open-folder'], actions), 'open-folder');
-  assert.strictEqual(routeTaskArg([exe, '--task=settings'], actions), 'settings');
-  assert.strictEqual(routeTaskArg([exe, '--task=activity'], actions), 'activity');
-  assert.strictEqual(routeTaskArg([exe, '--task', 'settings'], actions), 'settings', 'the split form routes too');
-  assert.deepStrictEqual(calls, ['open-folder', 'settings', 'activity', 'settings']);
-  // No task / unknown task → null: the caller does its normal launch.
-  // check-updates is unknown on purpose — the removed task degrades
-  // to a plain launch, and its (no longer wired) action never fires.
-  assert.strictEqual(routeTaskArg([exe], actions), null);
-  assert.strictEqual(routeTaskArg([exe, '--task=check-updates'], actions), null);
-  assert.strictEqual(routeTaskArg([exe, '--task=bogus'], actions), null);
-  assert.strictEqual(routeTaskArg([exe, '--task='], actions), null);
-  assert.strictEqual(parseTaskArg('not-an-array'), null);
-  assert.strictEqual(calls.length, 4, 'unknown tasks fired nothing');
-});
-
-test('0.5.4 jump list: main registers the tasks and routes cold start + second-instance identically', () => {
-  const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
-  assert.ok(main.includes('app.setUserTasks(buildUserTasks(exePath))'), 'tasks registered at startup');
-  assert.ok(main.includes('process.env.PORTABLE_EXECUTABLE_FILE || process.execPath'), 'icon/program = the portable exe when there is one');
-  assert.ok(main.includes('const startupTask = parseTaskArg(process.argv);'), 'cold start parses its own argv');
-  assert.ok(main.includes('show: !startupTask || !!startupSectionUrl'), 'a non-section task launch creates the main window hidden; a section task shows it');
-  assert.ok(main.includes('if (startupTask) routeTaskArg(process.argv, taskActions);'), 'cold start performs the task after startup');
-  assert.ok(main.includes('if (!routeTaskArg(argv, taskActions)) showWindow();'), 'second-instance routes its argv through the same router');
 });
 
 test('0.5.4 restart: a portable run relaunches the portable exe via WMI, then quits', () => {
@@ -3600,250 +3477,10 @@ test('0.5.4 restart: the exe WMI command quotes the path; main wires Restart thr
   const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
   assert.ok(main.includes('portableExePath: process.env.PORTABLE_EXECUTABLE_FILE || null'), 'portable runs target PORTABLE_EXECUTABLE_FILE');
   assert.ok(main.includes('launchViaWmi: defaultLaunchExeViaWmi'), 'the WMI launcher is the default');
-  assert.ok(main.includes('onRestart: restartMuse'), 'the tray Restart item is wired');
+  assert.ok(main.includes('onRestart: restartBridge'), 'the tray Restart item is wired');
 });
 
-// --- 0.5.6: Jump List Muse section shortcuts --------------------------------
-
-test('0.5.6 jump list: exactly nine tasks — the original three, then Search, Ideas, Goals, Library, Feed, Settings', () => {
-  const exe = 'C:\\Tools\\Muse\\Muse-Portable.exe';
-  const tasks = buildUserTasks(exe);
-  assert.strictEqual(TASK_DEFINITIONS.length, 9);
-  assert.strictEqual(tasks.length, 9);
-  assert.deepStrictEqual(
-    TASK_DEFINITIONS.map((d) => [d.task, d.title, d.arguments]),
-    [
-      ['open-folder', 'Open Assistant Folder', '--task=open-folder'],
-      ['settings', 'Assistant Folder & Storage…', '--task=settings'],
-      ['activity', 'Bridge Activity…', '--task=activity'],
-      ['search', 'Search', '--task=search'],
-      ['ideas', 'Ideas', '--task=ideas'],
-      ['goals', 'Goals', '--task=goals'],
-      ['library', 'Library', '--task=library'],
-      ['feed', 'Feed', '--task=feed'],
-      ['muse-settings', 'Settings', '--task=muse-settings'],
-    ],
-  );
-  for (const t of tasks) {
-    assert.strictEqual(t.program, exe);
-    assert.strictEqual(t.iconPath, exe, 'every task borrows the exe icon');
-    assert.strictEqual(t.iconIndex, 0);
-  }
-});
-
-test('0.5.6 jump list: the router maps all six new tasks; muse-settings is not the app settings window', () => {
-  const seen = [];
-  const actions = {
-    onOpenSettings: (task) => seen.push(['settings-window', task]),
-    onOpenAssistantFolder: (task) => seen.push(['folder', task]),
-    onOpenActivity: (task) => seen.push(['activity', task]),
-    onOpenMuseSection: (task) => seen.push(['section', task]),
-    onMuseChord: (task) => seen.push(['chord', task]),
-  };
-  const exe = 'C:\\Tools\\Muse\\Muse-Portable.exe';
-  assert.strictEqual(routeTaskArg([exe, '--task=search'], actions), 'search');
-  assert.strictEqual(routeTaskArg([exe, '--task=ideas'], actions), 'ideas');
-  assert.strictEqual(routeTaskArg([exe, '--task=goals'], actions), 'goals');
-  assert.strictEqual(routeTaskArg([exe, '--task=library'], actions), 'library');
-  assert.strictEqual(routeTaskArg([exe, '--task=feed'], actions), 'feed');
-  assert.strictEqual(routeTaskArg([exe, '--task=muse-settings'], actions), 'muse-settings');
-  assert.strictEqual(routeTaskArg([exe, '--task=settings'], actions), 'settings');
-  assert.deepStrictEqual(seen, [
-    ['chord', 'search'],
-    ['section', 'ideas'],
-    ['section', 'goals'],
-    ['section', 'library'],
-    ['section', 'feed'],
-    ['chord', 'muse-settings'],
-    ['settings-window', 'settings'],
-  ]);
-  // The arg split is the whole point of muse-settings: Muse's own
-  // Settings overlay rides the chord action, while --task=settings
-  // still opens the app's Assistant Folder & Storage window.
-  assert.strictEqual(TASK_ACTIONS['muse-settings'], 'onMuseChord');
-  assert.strictEqual(TASK_ACTIONS.settings, 'onOpenSettings');
-  assert.strictEqual(TASK_ACTIONS.search, 'onMuseChord');
-});
-
-test('0.5.6 muse sections: the URL map is exact and only the four routed sections have one', () => {
-  assert.deepStrictEqual(SECTION_URLS, {
-    ideas: 'https://muse.ai/ideas',
-    goals: 'https://muse.ai/goals',
-    library: 'https://muse.ai/library',
-    feed: 'https://muse.ai/feed',
-  });
-  assert.strictEqual(sectionUrlForTask('ideas'), 'https://muse.ai/ideas');
-  assert.strictEqual(sectionUrlForTask('goals'), 'https://muse.ai/goals');
-  assert.strictEqual(sectionUrlForTask('library'), 'https://muse.ai/library');
-  assert.strictEqual(sectionUrlForTask('feed'), 'https://muse.ai/feed');
-  for (const task of ['search', 'muse-settings', 'settings', 'open-folder', 'activity', 'check-updates', null, undefined]) {
-    assert.strictEqual(sectionUrlForTask(task), null, `no section URL for ${task}`);
-  }
-});
-
-test('0.5.6 muse sections: a running window is navigated to the exact section URL', () => {
-  const navs = [];
-  const win = {
-    webContents: { getURL: () => 'https://muse.ai/thread/abc' },
-    loadURL: (u) => navs.push(u),
-  };
-  assert.strictEqual(navigateWindowToSection(win, 'goals', null), true);
-  assert.deepStrictEqual(navs, ['https://muse.ai/goals']);
-  assert.strictEqual(navigateWindowToSection(win, 'feed', null), true);
-  assert.deepStrictEqual(navs, ['https://muse.ai/goals', 'https://muse.ai/feed']);
-});
-
-test('0.5.6 muse sections: no navigation when the window is already there or already loading it', () => {
-  const navs = [];
-  const atFeed = {
-    webContents: { getURL: () => 'https://muse.ai/feed' },
-    loadURL: (u) => navs.push(u),
-  };
-  assert.strictEqual(navigateWindowToSection(atFeed, 'feed', null), false, 'already on the section');
-  const coldStart = {
-    webContents: { getURL: () => '' },
-    loadURL: (u) => navs.push(u),
-  };
-  assert.strictEqual(
-    navigateWindowToSection(coldStart, 'ideas', 'https://muse.ai/ideas'),
-    false,
-    'the cold-start window was created at the URL — do not restart its load',
-  );
-  assert.strictEqual(navigateWindowToSection(coldStart, 'search', null), false, 'chord tasks never navigate');
-  assert.strictEqual(navigateWindowToSection(null, 'ideas', null), false, 'no window, no navigation');
-  assert.deepStrictEqual(navs, []);
-});
-
-test('0.5.6 muse sections: cold start creates the window at the section URL (wiring contract)', () => {
-  const mainWindowSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'mainWindow.js'), 'utf8');
-  assert.ok(mainWindowSrc.includes('{ show = true, url = MUSE_URL }'), 'the factory accepts an initial URL, defaulting to the muse.ai root');
-  assert.ok(mainWindowSrc.includes('win.loadURL(url);'), 'the window loads the requested URL');
-  const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
-  assert.ok(main.includes('const startupSectionUrl = startupTask ? sectionUrlForTask(startupTask) : null;'), 'cold start resolves the section URL from the task');
-  assert.ok(main.includes('url: startupSectionUrl || undefined'), 'the window is created directly at the section URL');
-  assert.ok(main.includes('coldStartSectionUrl = startupSectionUrl;'), 'the in-flight cold-start load is recorded for the router');
-  assert.ok(main.includes('onOpenMuseSection: openMuseSection'), 'the section action is wired into the task actions');
-  assert.ok(main.includes('navigateWindowToSection(mainWindow, task, alreadyRequested)'), 'the section action navigates through museNav');
-});
-
-test('0.5.6 muse chords: the chord definitions and input-event sequences are exact', () => {
-  assert.deepStrictEqual(CHORDS, {
-    search: { keyCode: 'K', modifiers: ['control'] },
-    'muse-settings': { keyCode: ',', modifiers: ['control'] },
-  });
-  assert.deepStrictEqual(chordInputEvents(chordForTask('search')), [
-    { type: 'keyDown', keyCode: 'K', modifiers: ['control'] },
-    { type: 'keyUp', keyCode: 'K', modifiers: ['control'] },
-  ]);
-  assert.deepStrictEqual(chordInputEvents(chordForTask('muse-settings')), [
-    { type: 'keyDown', keyCode: ',', modifiers: ['control'] },
-    { type: 'keyUp', keyCode: ',', modifiers: ['control'] },
-  ]);
-  assert.strictEqual(chordForTask('feed'), null, 'section tasks have no chord');
-  assert.strictEqual(chordForTask('settings'), null, 'the app settings window has no chord');
-  assert.strictEqual(CHORD_LOAD_TIMEOUT_MS, 15_000);
-});
-
-// A fake webContents + fake timers for the chord sender: the load
-// listener is captured, the timeout callback is captured, and
-// nothing fires unless the test fires it.
-function fakeChordRig({ loading }) {
-  const rig = {
-    sent: [],
-    logs: [],
-    clearedTimers: [],
-    removedListeners: [],
-    loadListener: null,
-    timeoutCallback: null,
-    timeoutMs: null,
-  };
-  rig.webContents = {
-    isLoading: () => loading,
-    once: (event, cb) => {
-      assert.strictEqual(event, 'did-finish-load');
-      rig.loadListener = cb;
-    },
-    removeListener: (event, cb) => rig.removedListeners.push([event, cb === rig.loadListener]),
-    sendInputEvent: (event) => rig.sent.push(event),
-  };
-  rig.timers = {
-    setTimeoutFn: (cb, ms) => {
-      rig.timeoutCallback = cb;
-      rig.timeoutMs = ms;
-      return 'timer-1';
-    },
-    clearTimeoutFn: (id) => rig.clearedTimers.push(id),
-  };
-  rig.log = (message) => rig.logs.push(message);
-  return rig;
-}
-
-test('0.5.6 muse chords: a loaded page gets the chord immediately', async () => {
-  const rig = fakeChordRig({ loading: false });
-  const sent = await sendChordWhenReady({
-    webContents: rig.webContents,
-    chord: chordForTask('search'),
-    log: rig.log,
-    ...rig.timers,
-  });
-  assert.strictEqual(sent, true);
-  assert.deepStrictEqual(rig.sent, [
-    { type: 'keyDown', keyCode: 'K', modifiers: ['control'] },
-    { type: 'keyUp', keyCode: 'K', modifiers: ['control'] },
-  ]);
-  assert.strictEqual(rig.loadListener, null, 'no load wait on a loaded page');
-  assert.deepStrictEqual(rig.logs, []);
-});
-
-test('0.5.6 muse chords: a still-loading page delays the chord until did-finish-load', async () => {
-  const rig = fakeChordRig({ loading: true });
-  const pending = sendChordWhenReady({
-    webContents: rig.webContents,
-    chord: chordForTask('muse-settings'),
-    log: rig.log,
-    ...rig.timers,
-  });
-  assert.deepStrictEqual(rig.sent, [], 'nothing fires while the page is loading');
-  assert.strictEqual(rig.timeoutMs, CHORD_LOAD_TIMEOUT_MS, 'the wait is timeout-guarded');
-  rig.loadListener();
-  const sent = await pending;
-  assert.strictEqual(sent, true);
-  assert.deepStrictEqual(rig.sent, [
-    { type: 'keyDown', keyCode: ',', modifiers: ['control'] },
-    { type: 'keyUp', keyCode: ',', modifiers: ['control'] },
-  ]);
-  assert.deepStrictEqual(rig.clearedTimers, ['timer-1'], 'the timeout is cancelled once the load lands');
-  assert.deepStrictEqual(rig.logs, []);
-});
-
-test('0.5.6 muse chords: the timeout path sends nothing and logs', async () => {
-  const rig = fakeChordRig({ loading: true });
-  const pending = sendChordWhenReady({
-    webContents: rig.webContents,
-    chord: chordForTask('search'),
-    timeoutMs: 5_000,
-    log: rig.log,
-    ...rig.timers,
-  });
-  assert.strictEqual(rig.timeoutMs, 5_000);
-  rig.timeoutCallback();
-  const sent = await pending;
-  assert.strictEqual(sent, false);
-  assert.deepStrictEqual(rig.sent, [], 'a chord never fires blind into an unloaded page');
-  assert.strictEqual(rig.logs.length, 1, 'exactly one log line');
-  assert.ok(rig.logs[0].includes('skipped'), 'the log line says the chord was skipped');
-  assert.deepStrictEqual(rig.removedListeners, [['did-finish-load', true]], 'the one-shot load listener is cleaned up');
-});
-
-test('0.5.6 muse chords: main wires the chord action through sendChordWhenReady (wiring contract)', () => {
-  const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
-  assert.ok(main.includes('onMuseChord: openMuseChord'), 'the chord action is wired into the task actions');
-  assert.ok(main.includes('sendChordWhenReady({'), 'the chord goes through the load-guarded sender');
-  assert.ok(main.includes('const chord = chordForTask(task);'), 'the chord resolves from the task name');
-  assert.ok(!main.includes('executeJavaScript'), 'no script injection into the muse.ai page');
-});
-
-// --- 0.5.9: fs.list timestamps, fs.delete, fs.move -------------------------
+// --- 0.5.9: fs.list timestamps (+ historical Activity lines) ----------------
 
 test('0.5.9 fs.list: entries carry createdAt/modifiedAt for files and directories', async () => {
   const env = makeEnv();
@@ -3867,199 +3504,7 @@ test('0.5.9 fs.list: entries carry createdAt/modifiedAt for files and directorie
   assert.strictEqual(folder.size, null, 'directory size stays null');
 });
 
-test('0.5.9 fs.delete: removes a file, result + audit name the kind', async () => {
-  const env = makeEnv({ 'fs.delete': 'allow' });
-  const rpc = makeHandler(env);
-  const target = path.join(env.assistantFolder, 'workspace', 'doomed.txt');
-  fs.writeFileSync(target, 'bye');
-  const result = await rpc('fs.delete', { path: target });
-  assert.strictEqual(result.kind, 'file');
-  assert.ok(result.path.endsWith('doomed.txt'));
-  assert.ok(!fs.existsSync(target), 'file is gone');
-  const last = env.auditEntries().at(-1);
-  assert.strictEqual(last.method, 'fs.delete');
-  assert.strictEqual(last.params.kind, 'file');
-  assert.strictEqual(last.outcome, 'ok');
-});
-
-test('0.5.9 fs.delete: removes a non-empty folder recursively, count reported', async () => {
-  const env = makeEnv({ 'fs.delete': 'allow' });
-  const rpc = makeHandler(env);
-  const dir = path.join(env.assistantFolder, 'shared', 'tree');
-  fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'a.txt'), 'a');
-  fs.writeFileSync(path.join(dir, 'sub', 'b.txt'), 'b');
-  const result = await rpc('fs.delete', { path: dir });
-  assert.strictEqual(result.kind, 'directory');
-  assert.strictEqual(result.count, 3, 'two files + one subfolder');
-  assert.ok(!fs.existsSync(dir), 'the whole tree is gone');
-  assert.strictEqual(env.auditEntries().at(-1).params.count, 3, 'audit summary carries the count');
-});
-
-test('0.5.9 fs.delete: missing path is a clean error', async () => {
-  const env = makeEnv({ 'fs.delete': 'allow' });
-  const rpc = makeHandler(env);
-  const missing = path.join(env.assistantFolder, 'workspace', 'ghost.txt');
-  await expectRpcError(rpc('fs.delete', { path: missing }), 'invalid_params');
-});
-
-test('0.5.9 fs.delete: the prompt names the blast radius before approval', async () => {
-  const env = makeEnv({ 'fs.delete': 'ask' });
-  const dir = path.join(env.assistantFolder, 'shared', 'victims');
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'one.txt'), '1');
-  fs.writeFileSync(path.join(dir, 'two.txt'), '2');
-  let seen = null;
-  const rpc = makeHandler(env, {
-    prompt: async (req) => {
-      seen = req;
-      return { allowed: true };
-    },
-  });
-  await rpc('fs.delete', { path: dir });
-  assert.strictEqual(seen.capability, 'fs.delete');
-  assert.ok(seen.detail.includes('Delete folder:'), `prompt says folder: ${seen.detail}`);
-  assert.ok(seen.detail.includes('(2 items)'), `prompt counts the contents: ${seen.detail}`);
-  assert.ok(!fs.existsSync(dir), 'the approved delete still executed');
-  assert.strictEqual(env.auditEntries().at(-1).decision, 'ask-granted');
-});
-
-test('0.5.9 policy: a stored policy without fs.delete/fs.move defaults them to ask', async () => {
-  // makeEnv's written policy predates both capabilities by
-  // construction (no keys for them) — the live install's permissions.json shape.
-  const env = makeEnv();
-  const policy = loadPolicy(env.userDataPath);
-  assert.strictEqual(policy.capabilities['fs.delete'], 'ask');
-  assert.strictEqual(policy.capabilities['fs.move'], 'ask');
-  assert.strictEqual(METHOD_CAPABILITY['fs.delete'], 'fs.delete');
-  assert.strictEqual(METHOD_CAPABILITY['fs.move'], 'fs.move');
-  // Behaviorally: the handler prompts rather than silently allowing,
-  // and a hand-stored "allow" is of course honored like any family's.
-  let seen = null;
-  const rpc = makeHandler(env, {
-    prompt: async (req) => {
-      seen = req;
-      return { allowed: true };
-    },
-  });
-  const target = path.join(env.assistantFolder, 'workspace', 'needs-asking.txt');
-  fs.writeFileSync(target, 'x');
-  await rpc('fs.delete', { path: target });
-  assert.strictEqual(seen.capability, 'fs.delete');
-  assert.strictEqual(env.auditEntries().at(-1).decision, 'ask-granted');
-});
-
-test('0.5.9 fs.move: renames a file in place', async () => {
-  const env = makeEnv({ 'fs.move': 'allow' });
-  const rpc = makeHandler(env);
-  const from = path.join(env.assistantFolder, 'workspace', 'before.txt');
-  const to = path.join(env.assistantFolder, 'workspace', 'after.txt');
-  fs.writeFileSync(from, 'payload');
-  const result = await rpc('fs.move', { path: from, newPath: to });
-  assert.ok(result.path.endsWith('before.txt'));
-  assert.ok(result.newPath.endsWith('after.txt'));
-  assert.ok(!fs.existsSync(from), 'source name is gone');
-  assert.strictEqual(fs.readFileSync(to, 'utf8'), 'payload');
-});
-
-test('0.5.9 fs.move: moves a file into another in-scope folder', async () => {
-  const env = makeEnv({ 'fs.move': 'allow' });
-  const rpc = makeHandler(env);
-  const from = path.join(env.assistantFolder, 'workspace', 'traveler.txt');
-  const to = path.join(env.assistantFolder, 'shared', 'traveler.txt');
-  fs.writeFileSync(from, 'on the move');
-  await rpc('fs.move', { path: from, newPath: to });
-  assert.ok(!fs.existsSync(from));
-  assert.strictEqual(fs.readFileSync(to, 'utf8'), 'on the move');
-  const last = env.auditEntries().at(-1);
-  assert.strictEqual(last.method, 'fs.move');
-  assert.ok(last.params.path.endsWith('traveler.txt'));
-  assert.ok(last.params.newPath.endsWith('traveler.txt'));
-});
-
-test('0.5.9 fs.move: out-of-scope source is scope_refused before any prompt', async () => {
-  const env = makeEnv({ 'fs.move': 'ask' });
-  let prompted = false;
-  const rpc = makeHandler(env, {
-    prompt: async () => {
-      prompted = true;
-      return { allowed: true };
-    },
-  });
-  const outside = path.join(env.outsideFolder, 'theirs.txt');
-  fs.writeFileSync(outside, 'not yours');
-  await expectRpcError(
-    rpc('fs.move', { path: outside, newPath: path.join(env.assistantFolder, 'workspace', 'stolen.txt') }),
-    'scope_refused',
-  );
-  assert.strictEqual(prompted, false, 'scope refusal precedes the prompt');
-  assert.ok(fs.existsSync(outside), 'source untouched');
-});
-
-test('0.5.9 fs.move: out-of-scope destination is scope_refused before any prompt', async () => {
-  const env = makeEnv({ 'fs.move': 'ask' });
-  let prompted = false;
-  const rpc = makeHandler(env, {
-    prompt: async () => {
-      prompted = true;
-      return { allowed: true };
-    },
-  });
-  const from = path.join(env.assistantFolder, 'workspace', 'mine.txt');
-  fs.writeFileSync(from, 'mine');
-  await expectRpcError(
-    rpc('fs.move', { path: from, newPath: path.join(env.outsideFolder, 'escaped.txt') }),
-    'scope_refused',
-  );
-  assert.strictEqual(prompted, false, 'scope refusal precedes the prompt');
-  assert.strictEqual(fs.readFileSync(from, 'utf8'), 'mine', 'source untouched');
-});
-
-test('0.5.9 fs.move: existing destination refuses before the prompt; both files survive', async () => {
-  const env = makeEnv({ 'fs.move': 'ask' });
-  let prompted = false;
-  const rpc = makeHandler(env, {
-    prompt: async () => {
-      prompted = true;
-      return { allowed: true };
-    },
-  });
-  const from = path.join(env.assistantFolder, 'workspace', 'challenger.txt');
-  const to = path.join(env.assistantFolder, 'workspace', 'incumbent.txt');
-  fs.writeFileSync(from, 'challenger');
-  fs.writeFileSync(to, 'incumbent');
-  await expectRpcError(rpc('fs.move', { path: from, newPath: to }), 'invalid_params');
-  assert.strictEqual(prompted, false, 'an impossible move never reaches the prompt');
-  assert.strictEqual(fs.readFileSync(from, 'utf8'), 'challenger', 'no silent overwrite, no move');
-  assert.strictEqual(fs.readFileSync(to, 'utf8'), 'incumbent', 'destination content intact');
-});
-
-test('0.5.9 fs.move: a folder cannot move into its own subtree', async () => {
-  const env = makeEnv({ 'fs.move': 'allow' });
-  const rpc = makeHandler(env);
-  const parent = path.join(env.assistantFolder, 'shared', 'parent');
-  fs.mkdirSync(parent, { recursive: true });
-  fs.writeFileSync(path.join(parent, 'kid.txt'), 'kid');
-  await expectRpcError(
-    rpc('fs.move', { path: parent, newPath: path.join(parent, 'inner', 'parent') }),
-    'invalid_params',
-  );
-  assert.strictEqual(fs.readFileSync(path.join(parent, 'kid.txt'), 'utf8'), 'kid', 'folder untouched');
-});
-
-test('0.5.9 fs.move: missing source is refused', async () => {
-  const env = makeEnv({ 'fs.move': 'allow' });
-  const rpc = makeHandler(env);
-  await expectRpcError(
-    rpc('fs.move', {
-      path: path.join(env.assistantFolder, 'workspace', 'ghost.txt'),
-      newPath: path.join(env.assistantFolder, 'workspace', 'ghost-2.txt'),
-    }),
-    'invalid_params',
-  );
-});
-
-test('0.5.9 activity: delete and move summaries', () => {
+test('0.5.9/0.8.0 activity: delete and move summaries still render for historical log lines', () => {
   assert.strictEqual(
     describeEntry({ method: 'fs.delete', params: { path: 'C:\\Users\\you\\Muse\\a.txt', kind: 'file' } }),
     'Delete file: C:\\Users\\you\\Muse\\a.txt',
@@ -4429,6 +3874,246 @@ test('0.7.0: Activity lines for the chrome family', () => {
   assert.strictEqual(describeEntry({ method: 'chrome.click', params: { ref: 'e3' } }), 'Chrome: click e3');
   assert.strictEqual(describeEntry({ method: 'chrome.snapshot', params: {} }), 'Chrome: read page');
 });
+
+// --- 0.8.0: the Bridge-daemon subtraction ------------------------------------
+
+test('0.8.0: the method set is exactly the 16 daemon methods', () => {
+  assert.deepStrictEqual(Object.keys(METHOD_CAPABILITY).sort(), [
+    'chrome.click',
+    'chrome.close',
+    'chrome.eval',
+    'chrome.launch',
+    'chrome.navigate',
+    'chrome.press',
+    'chrome.snapshot',
+    'chrome.status',
+    'chrome.tabs',
+    'chrome.type',
+    'fs.list',
+    'fs.read',
+    'fs.write',
+    'screen.capture',
+    'screen.list',
+    'shell.run',
+  ].sort());
+  assert.strictEqual(Object.keys(METHOD_CAPABILITY).length, 16);
+});
+
+test('0.8.0: removed methods are unknown_method, even with a stored allow', async () => {
+  const env = makeEnv({
+    'fs.delete': 'allow',
+    'fs.move': 'allow',
+    'app.launch': 'allow',
+    'process.list': 'allow',
+    'process.kill': 'allow',
+  });
+  const rpc = makeHandler(env);
+  for (const method of ['fs.mkdir', 'fs.delete', 'fs.move', 'app.launch', 'process.list', 'process.kill']) {
+    await expectRpcError(rpc(method, { path: env.assistantFolder, target: 'x', pid: 1 }), 'unknown_method');
+  }
+});
+
+test('0.8.0 permissions: defaults carry no removed capabilities; stale keys are ignored', () => {
+  for (const gone of ['fs.delete', 'fs.move', 'app.launch', 'process.list', 'process.kill']) {
+    assert.ok(!(gone in DEFAULT_POLICY.capabilities), `${gone} is not a default capability`);
+    assert.ok(!CAPABILITIES.includes(gone), `${gone} is not a known capability`);
+  }
+  const env = makeEnv();
+  env.writePolicy({
+    version: 1,
+    capabilities: { 'fs.read': 'allow', 'fs.delete': 'allow', 'process.kill': 'allow' },
+    approvedFolders: [],
+  });
+  const policy = loadPolicy(env.userDataPath);
+  assert.strictEqual(policy.capabilities['fs.read'], 'allow', 'known keys still load');
+  // The stale keys ride along in the loaded object but nothing maps
+  // to them — no method, no settings row (CAPABILITIES is the list).
+  assert.ok(!CAPABILITIES.some((c) => c === 'fs.delete' || c === 'process.kill'));
+});
+
+test('0.8.0 permissions: validateCapabilitySetting guards the settings write surface', () => {
+  assert.strictEqual(validateCapabilitySetting('fs.read', 'allow'), null);
+  assert.strictEqual(validateCapabilitySetting('fs.read', 'ask'), null);
+  assert.strictEqual(validateCapabilitySetting('shell.run', 'ask'), null);
+  assert.strictEqual(validateCapabilitySetting('shell.run', 'deny'), null);
+  assert.ok(validateCapabilitySetting('shell.run', 'allow'), 'shell.run can never be set to allow');
+  assert.ok(validateCapabilitySetting('chrome.eval', 'allow'), 'chrome.eval can never be set to allow');
+  assert.ok(validateCapabilitySetting('fs.delete', 'ask'), 'removed capabilities are unknown');
+  assert.ok(validateCapabilitySetting('fs.read', 'sometimes'), 'unknown modes are refused');
+});
+
+test('0.8.0: fs.write has no storage cap — a large write inside scope succeeds', async () => {
+  const env = makeEnv();
+  const rpc = makeHandler(env);
+  const big = path.join(env.assistantFolder, 'shared', 'big.txt');
+  const result = await rpc('fs.write', { path: big, content: 'x'.repeat(5 * 1024 * 1024) });
+  assert.strictEqual(result.bytes, 5 * 1024 * 1024);
+});
+
+test('0.8.0 settings: startAtLogon defaults on; maxStorageGB is gone from defaults and file', () => {
+  assert.strictEqual(SETTINGS_DEFAULTS.startAtLogon, true);
+  assert.ok(!('maxStorageGB' in SETTINGS_DEFAULTS), 'the cap default is gone');
+  assert.ok(REMOVED_SETTINGS_KEYS.includes('maxStorageGB'), 'the cap key is on the removed list');
+  const dir = settingsTmpDir();
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'settings.json'),
+      JSON.stringify({ assistantFolder: 'C:\\Users\\you\\Muse', maxStorageGB: 10 }),
+    );
+    const loaded = ensureSettings(dir);
+    assert.strictEqual(loaded.values.startAtLogon, true, 'existing installs gain the default');
+    assert.ok(!('maxStorageGB' in loaded.values));
+    const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+    assert.ok(!('maxStorageGB' in onDisk), 'dropped from the file at load');
+    assert.strictEqual(onDisk.startAtLogon, true, 'the new default persists');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('0.8.0 tailnetRebindAction: the full decision matrix', () => {
+  const withTs = { Tailscale: [v4('100.64.0.5')] };
+  const withTs2 = { Tailscale: [v4('100.64.0.9')] };
+  const without = { eth0: [v4('192.168.1.10')] };
+  // Remote access off: never act, whatever is bound or offered.
+  assert.deepStrictEqual(tailnetRebindAction(false, null, withTs), { action: 'none', address: null });
+  assert.deepStrictEqual(tailnetRebindAction(false, '100.64.0.5', without), { action: 'none', address: '100.64.0.5' });
+  // On, nothing bound, address appears -> bind (the started-before-Tailscale fix).
+  assert.deepStrictEqual(tailnetRebindAction(true, null, withTs), { action: 'bind', address: '100.64.0.5' });
+  // On, bound to the offered address -> steady state.
+  assert.deepStrictEqual(tailnetRebindAction(true, '100.64.0.5', withTs), { action: 'none', address: '100.64.0.5' });
+  // On, bound, address disappears -> unbind cleanly.
+  assert.deepStrictEqual(tailnetRebindAction(true, '100.64.0.5', without), { action: 'unbind', address: null });
+  // On, bound, address changes -> rebind to the new one.
+  assert.deepStrictEqual(tailnetRebindAction(true, '100.64.0.5', withTs2), { action: 'rebind', address: '100.64.0.9' });
+  // On, nothing bound, nothing offered -> wait.
+  assert.deepStrictEqual(tailnetRebindAction(true, null, without), { action: 'none', address: null });
+  assert.deepStrictEqual(tailnetRebindAction(true, null, null), { action: 'none', address: null });
+});
+
+test('0.8.0 activity: tailnet bind/unbind and allowlist decisions render in plain language', () => {
+  assert.strictEqual(
+    describeEntry({ event: 'tailnet_listener_bound', address: '100.64.0.5:47631' }),
+    'Remote access: Tailscale listener bound (100.64.0.5:47631)',
+  );
+  assert.strictEqual(
+    describeEntry({ event: 'tailnet_listener_unbound', address: '100.64.0.5:47631' }),
+    'Remote access: Tailscale listener unbound (100.64.0.5:47631)',
+  );
+  const [line] = formatActivity([
+    { ts: '2026-12-15T12:00:00.000Z', method: 'shell.run', params: { summary: 'echo hi' }, decision: 'allowlist', outcome: 'ok' },
+  ]);
+  assert.strictEqual(line.decision, 'allowed (remembered)');
+});
+
+test('0.8.0 migration: copies the known items, leaves the old folder untouched', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-migrate-'));
+  try {
+    const oldDir = path.join(root, 'Muse');
+    const newDir = path.join(root, 'Muse Bridge');
+    fs.mkdirSync(path.join(oldDir, 'chrome-profile', 'Default'), { recursive: true });
+    fs.mkdirSync(path.join(oldDir, 'updates'), { recursive: true });
+    fs.writeFileSync(path.join(oldDir, 'settings.json'), '{"assistantFolder":"X"}');
+    fs.writeFileSync(path.join(oldDir, 'permissions.json'), '{"capabilities":{}}');
+    fs.writeFileSync(path.join(oldDir, 'bridge-token.txt'), 'token-value');
+    fs.writeFileSync(path.join(oldDir, 'bridge-audit.log'), '{"ts":"t"}\n');
+    fs.writeFileSync(path.join(oldDir, 'chrome-profile', 'Default', 'Preferences'), '{}');
+    fs.writeFileSync(path.join(oldDir, 'updates', 'apply-update.log'), 'log');
+    fs.writeFileSync(path.join(oldDir, 'unrelated.txt'), 'not migrated');
+
+    const result = migrateUserData(oldDir, newDir);
+    assert.deepStrictEqual(result.failed, []);
+    assert.deepStrictEqual(
+      [...result.copied].sort(),
+      ['bridge-audit.log', 'bridge-token.txt', 'chrome-profile', 'permissions.json', 'settings.json', 'updates'],
+    );
+    assert.strictEqual(fs.readFileSync(path.join(newDir, 'bridge-token.txt'), 'utf8'), 'token-value');
+    assert.ok(fs.existsSync(path.join(newDir, 'chrome-profile', 'Default', 'Preferences')));
+    assert.ok(!fs.existsSync(path.join(newDir, 'unrelated.txt')), 'unknown items stay behind');
+    // Copy, never move: the old folder is intact as a fallback.
+    assert.ok(fs.existsSync(path.join(oldDir, 'settings.json')));
+    assert.ok(fs.existsSync(path.join(oldDir, 'chrome-profile', 'Default', 'Preferences')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('0.8.0 migration: never overwrites what the new folder already has', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-migrate-'));
+  try {
+    const oldDir = path.join(root, 'Muse');
+    const newDir = path.join(root, 'Muse Bridge');
+    fs.mkdirSync(oldDir, { recursive: true });
+    fs.mkdirSync(newDir, { recursive: true });
+    fs.writeFileSync(path.join(oldDir, 'settings.json'), '{"assistantFolder":"OLD"}');
+    fs.writeFileSync(path.join(oldDir, 'bridge-token.txt'), 'old-token');
+    fs.writeFileSync(path.join(newDir, 'settings.json'), '{"assistantFolder":"NEW"}');
+
+    const result = migrateUserData(oldDir, newDir);
+    assert.deepStrictEqual(result.copied, ['bridge-token.txt']);
+    assert.deepStrictEqual(result.skipped, ['settings.json']);
+    assert.strictEqual(
+      fs.readFileSync(path.join(newDir, 'settings.json'), 'utf8'),
+      '{"assistantFolder":"NEW"}',
+      'the existing new-folder file wins',
+    );
+    // A second run copies nothing at all.
+    const again = migrateUserData(oldDir, newDir);
+    assert.deepStrictEqual(again.copied, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('0.8.0 migration: no old folder is a clean no-op', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-migrate-'));
+  try {
+    const result = migrateUserData(path.join(root, 'Muse'), path.join(root, 'Muse Bridge'));
+    assert.deepStrictEqual(result, { copied: [], skipped: [], failed: [] });
+    assert.ok(!fs.existsSync(path.join(root, 'Muse Bridge')), 'nothing is created');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('0.8.0 wiring: daemon main — migration first, login item, rebind poll, no chat shell', () => {
+  const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+  const main = read('src/main.js').replace(/\r\n/g, '\n');
+  // Migration runs before anything reads userData.
+  const migrateAt = main.indexOf('migrateUserData(');
+  assert.ok(migrateAt > 0, 'main runs the userData migration');
+  assert.ok(migrateAt < main.indexOf('ensurePermissionsPolicy(userDataPath)'), 'migration precedes the policy load');
+  assert.ok(migrateAt < main.indexOf('ensureSettings(userDataPath)'), 'migration precedes the settings load');
+  assert.ok(main.includes("path.join(app.getPath('appData'), 'Muse')"), 'the old folder is the migration source');
+  assert.ok(main.includes("app.setName('Muse Bridge')"), 'the app name is Muse Bridge');
+  assert.ok(main.includes("'Muse Bridge')"), 'userData is pinned to the Muse Bridge folder');
+  // Start at logon: applied at startup and via the settings hook;
+  // portable runs register the portable exe, not the temp extraction.
+  assert.ok(main.includes('app.setLoginItemSettings({'), 'the login item is set from main');
+  assert.ok(main.includes('path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath'), 'portable runs register the portable exe');
+  assert.ok(main.includes('applyStartAtLogon(settings.startAtLogon !== false)'), 'applied at startup from the setting');
+  assert.ok(main.includes('applyStartAtLogon: (enabled) => applyStartAtLogon(enabled)'), 'the settings toggle reaches main');
+  // Auto-rebind poll.
+  assert.ok(main.includes('setInterval(pollTailnetRebind, TAILNET_REBIND_POLL_MS)'), 'the rebind poll runs');
+  assert.ok(main.includes('tailnetRebindAction(enabled, boundTailnetAddress'), 'the poll uses the pure decision');
+  assert.ok(main.includes("event: 'tailnet_listener_unbound'"), 'unbinds are audited');
+  // Second launch opens Settings; no chat shell remains.
+  assert.ok(main.includes("app.on('second-instance', () => {\n    openSettingsWindow();"), 'a second launch opens Settings');
+  for (const gone of ['./mainWindow', './jumpList', './museNav', './windowState', 'globalShortcut', 'setUserTasks', 'createMainWindow']) {
+    assert.ok(!main.includes(gone), `main no longer references ${gone}`);
+  }
+  // Settings surface: permissions + start-at-logon IPC, no cap IPC.
+  const handlers = read('src/settingsHandlers.js');
+  assert.ok(handlers.includes("'settings:set-capability'"), 'the permissions edit handler exists');
+  assert.ok(handlers.includes("'settings:set-start-at-logon'"), 'the start-at-logon handler exists');
+  assert.ok(!handlers.includes('settings:save-cap'), 'the cap handler is gone');
+  const page = read('src/settings/index.html');
+  assert.ok(!page.includes('capInput'), 'the cap editor is gone from the page');
+  assert.ok(!page.includes('usageBar'), 'the storage meter is gone from the page');
+  assert.ok(page.includes('permissionRows'), 'the Permissions section exists');
+  assert.ok(page.includes('startAtLogonToggle'), 'the start-at-logon toggle exists');
+});
+
 
 // ---------------------------------------------------------------------------
 

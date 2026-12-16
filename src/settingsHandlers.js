@@ -7,8 +7,15 @@
 const { dialog, app } = require('electron');
 const fs = require('fs');
 const { applyOutcomeLabel } = require('./updater');
-const { getStorageInfo, destinationForParent, normalizeSubfolders } = require('./assistantFolder');
+const { destinationForParent, normalizeSubfolders } = require('./assistantFolder');
 const { saveSettings } = require('./settings');
+const {
+  CAPABILITIES,
+  NEVER_ALLOW_CAPABILITIES,
+  loadPolicy,
+  setCapability,
+  validateCapabilitySetting,
+} = require('./permissions');
 const { precheckMove, moveAssistantFolder, listRemains, appendMoveLog } = require('./moveFolder');
 
 // THE remote-access settings path (0.3.0; shared since 0.5.4): flip
@@ -65,12 +72,30 @@ function registerSettingsHandlers(ipcMain, context) {
     return s && s.backup ? s.backup.version : null;
   };
 
+  // The Permissions section's rows (0.8.0): every known capability
+  // with its stored mode, read fresh from permissions.json so the
+  // window shows what the gate will actually do. Stale keys for
+  // removed methods are not rendered (CAPABILITIES is the list).
+  // neverAllow tells the page not to offer "allow" for shell.run /
+  // chrome.eval.
+  const permissionRows = () => {
+    const policy = loadPolicy(context.userDataPath);
+    return CAPABILITIES.map((capability) => ({
+      capability,
+      mode: policy.capabilities[capability] || 'ask',
+      neverAllow: NEVER_ALLOW_CAPABILITIES.has(capability),
+    }));
+  };
+
   const currentState = () => ({
-    ...getStorageInfo(context.settings),
+    folder: context.settings.assistantFolder,
     moving: context.moving,
     bridgeRemoteAccess: !!context.settings.bridgeRemoteAccess,
     bridgeStatus:
       typeof context.getBridgeStatus === 'function' ? context.getBridgeStatus().label : '',
+    startAtLogon: context.settings.startAtLogon !== false,
+    permissions: permissionRows(),
+    approvedFolders: loadPolicy(context.userDataPath).approvedFolders,
     appVersion: app.getVersion(),
     updateStatus: updateStatus(),
     backupVersion: backupVersion(),
@@ -121,14 +146,30 @@ function registerSettingsHandlers(ipcMain, context) {
     return currentState();
   });
 
-  ipcMain.handle('settings:save-cap', (_event, gb) => {
-    const value = Number(gb);
-    if (!Number.isFinite(value) || value <= 0) {
-      throw new Error('Max storage must be a positive number of GB.');
-    }
-    context.settings.maxStorageGB = Math.round(value * 100) / 100;
+  // Start at logon (0.8.0): persist the setting, then let main
+  // apply it to the OS login item (context.applyStartAtLogon —
+  // the Electron call lives in main, beside the portable-exe path
+  // logic it depends on).
+  ipcMain.handle('settings:set-start-at-logon', (_event, enabled) => {
+    context.settings.startAtLogon = !!enabled;
     saveSettings(context.userDataPath, context.settings);
-    console.log(`[settings] maxStorageGB set to ${context.settings.maxStorageGB}`);
+    console.log(`[settings] startAtLogon set to ${context.settings.startAtLogon}`);
+    if (typeof context.applyStartAtLogon === 'function') {
+      context.applyStartAtLogon(context.settings.startAtLogon);
+    }
+    return currentState();
+  });
+
+  // Permissions edit (0.8.0): one capability's mode, validated
+  // against the known list (a never-allow capability cannot be set
+  // to "allow" here either — see validateCapabilitySetting), then
+  // persisted through the same setCapability the prompt's
+  // always-allow uses. The gate re-reads the file on every call,
+  // so the change is live immediately.
+  ipcMain.handle('settings:set-capability', (_event, capability, mode) => {
+    const problem = validateCapabilitySetting(capability, mode);
+    if (problem) throw new Error(problem);
+    setCapability(context.userDataPath, capability, mode);
     return currentState();
   });
 

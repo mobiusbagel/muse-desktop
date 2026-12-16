@@ -4,13 +4,13 @@
 // scripts/stamp-exe.js verifies the exe it stamps in dist/win-unpacked,
 // but the artifact users actually run is the portable .exe — and the
 // 0.3.0 icon investigation had to prove *by hand* that the stamp
-// survives portable packaging (the shipped portable's inner Muse.exe
+// survives portable packaging (the shipped portable's inner exe
 // was byte-identical to the stamped one that time; nothing checked it
 // automatically). This script closes that gap: it extracts the FINAL
 // portable artifact and asserts, against the exe inside it:
 //
 //   (a) the icon-group frames byte-match build/icon.ico,
-//   (b) FileDescription reads the package.json productName ("Muse")
+//   (b) FileDescription reads the package.json productName
 //       in every language of the version resource,
 //   (c) FileVersion reads the package.json version in every language.
 //
@@ -125,8 +125,8 @@ async function main() {
     if (!appArchive) fail('portable payload archive ($PLUGINSDIR/app-64.7z) not found after extraction');
     const stage2 = path.join(workDir, 'app');
     extract(sevenZip, appArchive, stage2);
-    const innerExe = findFile(stage2, 'Muse.exe');
-    if (!innerExe) fail('Muse.exe not found inside the portable payload');
+    const innerExe = findFile(stage2, `${expectedName}.exe`);
+    if (!innerExe) fail(`${expectedName}.exe not found inside the portable payload`);
     console.log(`[verify-portable] inner exe: ${path.relative(workDir, innerExe)} (${fs.statSync(innerExe).size} bytes)`);
 
     const resedit = await loadResedit();
@@ -188,7 +188,7 @@ async function main() {
       for (const problem of problems) console.error(`[verify-portable] ✗ ${problem}`);
       fail(`${problems.length} check(s) failed — the portable artifact does not carry the stamp`);
     }
-    console.log(`[verify-portable] PASS: the portable artifact carries the Muse stamp (name, version ${expectedVersion}, icon)`);
+    console.log(`[verify-portable] PASS: the portable artifact carries the ${expectedName} stamp (name, version ${expectedVersion}, icon)`);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }

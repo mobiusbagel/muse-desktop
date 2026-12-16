@@ -45,7 +45,7 @@ function readBody(req) {
 }
 
 // The one and only request handler. Every listener (loopback, tailnet)
-// serves this — auth, scope, permission, moving, and cap checks included.
+// serves this — auth, scope, permission, and moving checks included.
 function createBridgeHandler({ version, getStorageInfo, isMoving, getBridgeToken, handleRpc, onAuthFailure }) {
   const authorized = (req) =>
     typeof getBridgeToken === 'function' && tokenMatches(req.headers['x-bridge-token'], getBridgeToken());
@@ -56,7 +56,7 @@ function createBridgeHandler({ version, getStorageInfo, isMoving, getBridgeToken
         // While an assistant-folder move is running, /health reports
         // storage: "moving" and fs tool calls refuse until it flips back.
         const moving = typeof isMoving === 'function' && isMoving();
-        sendJson(res, 200, { app: 'Muse', version, bridge: 'live', storage: moving ? 'moving' : 'ok' });
+        sendJson(res, 200, { app: 'Muse Bridge', version, bridge: 'live', storage: moving ? 'moving' : 'ok' });
         return;
       }
 

@@ -1,3 +1,49 @@
+# Muse Bridge 0.8.0
+
+**Muse Desktop becomes Muse Bridge: a headless daemon.**
+
+The official Muse app now covers chat, general file access, GUI
+control, and your real browser — so this app stops duplicating it
+and keeps only what the official app cannot do: permission-gated
+shell commands, whole-screen screenshots, scoped file access, and
+the dedicated Chrome window, reachable over Tailscale with the same
+prompts and audit log as before.
+
+- **No more chat window.** The muse.ai shell, Jump List, and
+  global hotkey are gone. The app lives in the tray: status lines,
+  Remote Access, Bridge Activity, Settings, updates, Restart,
+  Quit. Left-clicking the tray icon — or launching the app again —
+  opens Settings.
+- **Renamed, data migrated.** The app is **Muse Bridge** now
+  (shortcuts, tray, window titles). Its data folder moves from
+  `%APPDATA%\Muse` to `%APPDATA%\Muse Bridge`; on first run your
+  settings, permissions (including remembered commands), bridge
+  token, audit log, and Chrome profile are copied across
+  automatically. The old folder is left untouched as a fallback,
+  and the assistant folder itself keeps its name and location.
+  Artifact names are unchanged (`Muse-Portable.exe`,
+  `Muse-Setup-<version>.exe`), so updating from 0.7.0 just works.
+- **Starts at logon** by default, so the bridge is up when you
+  need it. Toggle in Settings.
+- **Tailscale auto-rebind.** If Tailscale comes up after the app,
+  the bridge now binds its tailnet listener by itself within
+  seconds — no more restarting the app to make remote access work.
+  Address changes and disconnects are handled the same way, and
+  bind/unbind events show in Bridge Activity.
+- **Six tools removed:** `fs.mkdir`, `fs.delete`, `fs.move`,
+  `app.launch`, `process.list`, `process.kill` — the official app
+  covers that ground. The bridge is 16 tools now. Old permission
+  keys for them are ignored.
+- **Storage cap removed.** The assistant folder has no size cap
+  and no usage meter; `fs.write` no longer refuses on size.
+- **Permissions in Settings.** Every capability's
+  Ask / Always allow / Deny is editable in the Settings window
+  (`shell.run` and `chrome.eval` still cannot be set to always
+  allow — remembered exact strings remain the only silent path).
+
+Everything else is unchanged: the same token, prompts, audit log,
+dedicated Chrome profile, signed updates, and folder move flow.
+
 # Muse Desktop 0.7.0
 
 **Muse can drive a dedicated Chrome window on this PC now.**

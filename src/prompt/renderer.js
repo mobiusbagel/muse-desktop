@@ -6,12 +6,7 @@
 const CAPABILITY_LABELS = {
   'fs.list': 'List folder contents',
   'fs.read': 'Read a file',
-  'fs.write': 'Write or create files/folders',
-  'fs.delete': 'Delete a file or folder',
-  'fs.move': 'Move or rename a file or folder',
-  'app.launch': 'Launch an application',
-  'process.list': 'List running processes',
-  'process.kill': 'End a process',
+  'fs.write': 'Write a file',
   'shell.run': 'Run a command',
   'screen.capture': 'Take a screenshot',
   'chrome.launch': 'Control Chrome (dedicated profile)',

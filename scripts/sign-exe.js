@@ -38,7 +38,7 @@
 // invalidate the signature) and in this order in the release chain:
 //   pack → stamp → sign inner → dist:portable → verify:portable →
 //   sign outer → dist:setup → sign setup
-// The inner dist/win-unpacked/Muse.exe is signed before the portable
+// The inner dist/win-unpacked/Muse Bridge.exe is signed before the portable
 // and the installer are packed from it (both payloads carry the signed
 // exe byte-for-byte); the portable stub and the Setup exe are signed
 // last because they are the files Windows SmartScreen evaluates.
@@ -51,7 +51,7 @@
 //
 // Usage:
 //   node scripts/sign-exe.js            sign inner + outer (whichever exist)
-//   node scripts/sign-exe.js inner      sign dist/win-unpacked/Muse.exe only
+//   node scripts/sign-exe.js inner      sign dist/win-unpacked/Muse Bridge.exe only
 //   node scripts/sign-exe.js outer      sign dist/Muse-Portable.exe only
 //   node scripts/sign-exe.js setup      sign dist/Muse-Setup-<version>.exe
 //   node scripts/sign-exe.js <exe>      sign that file
@@ -116,7 +116,7 @@ function signOneOssl(filePath, password) {
     'sign',
     '-pkcs12', pfxPath,
     '-readpass', password.passFile,
-    '-n', 'Muse',
+    '-n', 'Muse Bridge',
     '-h', 'sha256',
   ];
   let timestamped = true;
@@ -190,7 +190,7 @@ function runSigntool(signtool, args) {
 
 function signOneSigntool(filePath, password) {
   const signtool = findSigntool();
-  const baseArgs = ['sign', '/fd', 'sha256', '/f', pfxPath, '/p', password.value, '/d', 'Muse'];
+  const baseArgs = ['sign', '/fd', 'sha256', '/f', pfxPath, '/p', password.value, '/d', 'Muse Bridge'];
   let timestamped = true;
   try {
     runSigntool(signtool, [...baseArgs, '/tr', TIMESTAMP_URL, '/td', 'sha256', filePath]);
@@ -241,7 +241,7 @@ function findSetupExe() {
 }
 
 function main() {
-  const inner = path.join(projectRoot, 'dist', 'win-unpacked', 'Muse.exe');
+  const inner = path.join(projectRoot, 'dist', 'win-unpacked', 'Muse Bridge.exe');
   const outer = path.join(projectRoot, 'dist', 'Muse-Portable.exe');
   const arg = process.argv[2];
 

@@ -107,11 +107,40 @@ function getBridgeStatus(remoteAccessEnabled, interfaces, port = BRIDGE_PORT, pr
   return { mode: 'tailscale', reason: null, address, label: `Bridge: Tailscale — ${address}:${port}` };
 }
 
+// Tailscale auto-rebind (0.8.0). Before this, the tailnet listener
+// was bound only when listeners (re)started — app launch or a
+// remote-access toggle — so an app that started before Tailscale
+// came up stayed loopback-only until restarted, while the status
+// line (recomputed on every read) claimed the tailnet address. Now
+// main re-probes periodically while remote access is on and asks
+// this pure function what to do:
+//
+//   tailnetRebindAction(enabled, boundAddress, interfaces)
+//     -> { action: 'none' | 'bind' | 'unbind' | 'rebind', address }
+//
+// `boundAddress` is the tailnet IPv4 the listener is actually bound
+// to right now (null when loopback-only); `address` is the desired
+// tailnet IPv4 after the action (null when loopback-only). 'bind'
+// and 'rebind' both end bound to `address`; they differ only in
+// whether a previous tailnet listener has to come down first, which
+// the caller logs. When remote access is off the answer is always
+// 'none' — the toggle path owns binding then.
+function tailnetRebindAction(remoteAccessEnabled, boundAddress, interfaces) {
+  if (!remoteAccessEnabled) return { action: 'none', address: boundAddress || null };
+  const desired = findTailscaleAddress(interfaces);
+  const bound = boundAddress || null;
+  if (desired === bound) return { action: 'none', address: bound };
+  if (desired && !bound) return { action: 'bind', address: desired };
+  if (!desired && bound) return { action: 'unbind', address: null };
+  return { action: 'rebind', address: desired };
+}
+
 module.exports = {
   findTailscaleAddress,
   hasTailscaleAdapter,
   tailscaleMissingReason,
   getBridgeStatus,
+  tailnetRebindAction,
   isTailscaleIPv4,
   BRIDGE_PORT,
 };

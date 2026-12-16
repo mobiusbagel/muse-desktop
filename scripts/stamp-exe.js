@@ -258,7 +258,7 @@ async function main() {
   }
   const pkg = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8'));
   let iconPath = path.join(projectRoot, 'build', 'icon.ico');
-  let name = (pkg.build && pkg.build.productName) || 'Muse';
+  let name = (pkg.build && pkg.build.productName) || 'Muse Bridge';
   let version = pkg.version;
   for (let i = 1; i < args.length; i++) {
     if (args[i] === '--icon') iconPath = path.resolve(args[++i]);

@@ -1,14 +1,29 @@
 // Renderer for the local settings page. Talks to the main process only via
-// the window.museSettings bridge from preload.js.
+// the window.museSettings bridge from preload.js. Controls and one-line
+// state only — no explanatory prose (the standing UI rule).
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const BYTES_PER_GB = 1024 ** 3;
-// formatBytes / formatPercent are globals from ../formatBytes.js
-// (loaded before this script in index.html) — adaptive display from the
-// exact byte count, so small usage never renders as "0.00 GB".
 const cleanErr = (err) =>
   String((err && err.message) || err).replace(/^Error invoking remote method '[^']+':\s*/, '');
+
+// Capability labels mirror the permission prompt's (prompt/renderer.js).
+const CAPABILITY_LABELS = {
+  'fs.list': 'List folder contents',
+  'fs.read': 'Read a file',
+  'fs.write': 'Write a file',
+  'shell.run': 'Run a command',
+  'screen.capture': 'Take a screenshot',
+  'chrome.launch': 'Control Chrome (dedicated profile)',
+  'chrome.tabs': 'Manage Chrome tabs',
+  'chrome.navigate': 'Navigate Chrome',
+  'chrome.snapshot': 'Read a page in Chrome',
+  'chrome.act': 'Click / press keys in Chrome',
+  'chrome.type': 'Type into Chrome',
+  'chrome.eval': 'Run a script in the page (Chrome)',
+};
+
+const MODE_LABELS = { ask: 'Ask', allow: 'Always allow', deny: 'Deny' };
 
 // Move-flow errors render as single plain sentences (0.2.4 design rule:
 // the move UI carries no explanatory prose — controls and one-line state
@@ -36,22 +51,63 @@ function setStatus(msg, isError = false) {
   el.className = isError ? 'status error' : 'status';
 }
 
+// One row per capability: label + mode select. A never-allow
+// capability (shell.run, chrome.eval) gets no "Always allow"
+// option — the gate would coerce it to Ask anyway, and the control
+// must not claim otherwise. All text via textContent.
+function renderPermissions() {
+  const box = $('permissionRows');
+  box.textContent = '';
+  for (const row of state.permissions || []) {
+    const div = document.createElement('div');
+    div.className = 'perm-row';
+    const label = document.createElement('span');
+    label.textContent = CAPABILITY_LABELS[row.capability] || row.capability;
+    const select = document.createElement('select');
+    for (const mode of ['ask', 'allow', 'deny']) {
+      if (mode === 'allow' && row.neverAllow) continue;
+      const option = document.createElement('option');
+      option.value = mode;
+      option.textContent = MODE_LABELS[mode];
+      select.appendChild(option);
+    }
+    // A stored "allow" on a never-allow capability (hand-edited
+    // file) renders as Ask — the mode the gate actually applies.
+    select.value = row.neverAllow && row.mode === 'allow' ? 'ask' : row.mode;
+    select.addEventListener('change', async () => {
+      try {
+        state = await window.museSettings.setCapability(row.capability, select.value);
+        render();
+      } catch (err) {
+        setStatus(cleanErr(err), true);
+        await refresh();
+      }
+    });
+    div.appendChild(label);
+    div.appendChild(select);
+    box.appendChild(div);
+  }
+  const approved = state.approvedFolders || [];
+  $('approvedFoldersBox').classList.toggle('hidden', approved.length === 0);
+  const approvedBox = $('approvedFolders');
+  approvedBox.textContent = '';
+  for (const folder of approved) {
+    const div = document.createElement('div');
+    div.className = 'path';
+    div.style.marginTop = '6px';
+    div.textContent = folder;
+    approvedBox.appendChild(div);
+  }
+}
+
 function render() {
   if (!state) return;
   $('folderPath').textContent = state.folder;
-  const capBytes = state.maxStorageGB * BYTES_PER_GB;
-  const usageEl = $('usageText');
-  usageEl.textContent =
-    `${formatBytes(state.usedBytes)} used of ${state.maxStorageGB} GB cap ` +
-    `(${formatPercent(state.usedBytes, capBytes)})`;
-  usageEl.title = `${state.usedBytes.toLocaleString('en-US')} bytes`;
-  $('usageBar').style.width =
-    `${capBytes > 0 ? Math.min(100, (state.usedBytes / capBytes) * 100) : 0}%`;
-  if (document.activeElement !== $('capInput')) $('capInput').value = state.maxStorageGB;
   $('moveBtn').disabled = state.moving;
-  $('saveCapBtn').disabled = state.moving;
   $('remoteAccessToggle').checked = !!state.bridgeRemoteAccess;
   $('bridgeStatus').textContent = state.bridgeStatus || '';
+  $('startAtLogonToggle').checked = !!state.startAtLogon;
+  renderPermissions();
   $('appVersionText').textContent = state.appVersion ? `Version ${state.appVersion}` : '';
   $('updateStatusText').textContent = state.updateStatus || '';
   // The rollback control exists only while a confirmed backup does
@@ -66,19 +122,19 @@ async function refresh() {
   render();
 }
 
-$('saveCapBtn').addEventListener('click', async () => {
-  try {
-    state = await window.museSettings.saveCap($('capInput').value);
-    render();
-    setStatus('Storage cap saved.');
-  } catch (err) {
-    setStatus(cleanErr(err), true);
-  }
-});
-
 $('remoteAccessToggle').addEventListener('change', async (event) => {
   try {
     state = await window.museSettings.setRemoteAccess(event.target.checked);
+    render();
+  } catch (err) {
+    setStatus(cleanErr(err), true);
+    await refresh();
+  }
+});
+
+$('startAtLogonToggle').addEventListener('change', async (event) => {
+  try {
+    state = await window.museSettings.setStartAtLogon(event.target.checked);
     render();
   } catch (err) {
     setStatus(cleanErr(err), true);
@@ -182,7 +238,6 @@ async function startMove() {
   $('progressBar').style.width = '0%';
   $('progressText').textContent = '0%';
   $('moveBtn').disabled = true;
-  $('saveCapBtn').disabled = true;
   setStatus('Moving…');
   try {
     const res = await window.museSettings.startMove(dest);

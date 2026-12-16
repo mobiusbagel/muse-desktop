@@ -1,6 +1,5 @@
 // App settings, stored as settings.json in userData alongside
-// permissions.json. Phase 1 only reads/writes this file; an in-app
-// settings UI lands in a later phase.
+// permissions.json.
 'use strict';
 
 const fs = require('fs');
@@ -10,13 +9,17 @@ const path = require('path');
 const DEFAULT_SETTINGS = {
   // %USERPROFILE%\Muse on Windows.
   assistantFolder: path.join(os.homedir(), 'Muse'),
-  maxStorageGB: 10,
   // 0.3.0: when true, the bridge additionally listens on the machine's
   // Tailscale IPv4 (never a LAN/public address). Off = loopback only.
   bridgeRemoteAccess: false,
   // 0.5.0: gates the updater's once-after-launch check only; a manual
   // "Check now" always runs.
   autoCheckUpdates: true,
+  // 0.8.0: the daemon starts at logon by default (a tray-resident
+  // bridge that only runs when launched by hand is down exactly when
+  // it is needed). The settings window's toggle flips this; main
+  // applies it via setLoginItemSettings at startup and on toggle.
+  startAtLogon: true,
 };
 
 // Settings keys removed by later builds (0.5.5 removed
@@ -25,7 +28,8 @@ const DEFAULT_SETTINGS = {
 // file dirty, so the existing save flow rewrites settings.json
 // without them — a removed setting never rides along in the live
 // object and gets re-persisted by every later save.
-const REMOVED_SETTINGS_KEYS = ['trayLeftClick'];
+// 0.8.0 also removed `maxStorageGB` with the storage cap itself.
+const REMOVED_SETTINGS_KEYS = ['trayLeftClick', 'maxStorageGB'];
 
 function saveSettings(userDataPath, values) {
   const file = path.join(userDataPath, 'settings.json');

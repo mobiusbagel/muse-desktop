@@ -1,28 +1,26 @@
 // System tray icon and its context menu.
 //
-// Design rule (0.5.4): the tray menu is the cockpit of the RUNNING
-// app — state + lifecycle only. Destinations (settings, the folder,
-// activity) live on the Windows Jump List instead (jumpList.js);
-// no item appears on both surfaces.
-//
-// A left-click on the icon toggles the main window — the original
-// behavior, unconditional since 0.5.5 (the 0.5.3 trayLeftClick
-// setting that could reroute it to the settings window is removed).
+// 0.8.0: the app is a headless Bridge daemon — there is no main
+// window. The tray menu is the whole cockpit: two status lines
+// (version; bridge state in the settings window's own wording), the
+// Remote Access toggle, the two on-demand windows (Bridge Activity,
+// Settings), the state-driven updates item, Restart, and Quit.
+// A left-click on the icon opens Settings, the same surface a
+// second launch opens.
 //
 // The menu is built by a PURE template function from an app-state
 // snapshot, and createTray rebuilds it whenever main reports a
-// state change (window visibility, remote-access toggle, bridge
-// bind, updater state) — so what the menu says is always true:
-// the toggle reads "Hide Muse" only while the window is visible,
-// the Remote Access checkbox mirrors the setting, and the updates
-// item turns into the pending restart when one is verified.
+// state change (remote-access toggle, bridge rebind, updater
+// state) — so what the menu says is always true: the Remote Access
+// checkbox mirrors the setting, and the updates item turns into
+// the pending restart when one is verified.
 'use strict';
 
 const { Tray, Menu, nativeImage } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
-// The updates item is the state-driven one (0.5.4):
+// The updates item is the state-driven one:
 //   checking        → disabled "Checking…"
 //   ready           → "Restart to Update to <version>…" — its click
 //                     runs the existing ready-prompt flow (main
@@ -46,23 +44,21 @@ function updatesMenuItem(state, actions) {
 //   version,           // app version, for the status line
 //   bridgeStatusLabel, // the settings window's bridge status line
 //                      // (bridgeNetwork's getBridgeStatus label)
-//   windowVisible,     // main window currently visible
 //   remoteAccess,      // the bridgeRemoteAccess setting
 //   updateState,       // updater state ('idle' | 'checking' |
 //                      // 'up-to-date' | 'ready' | 'error')
 //   pendingVersion,    // verified update's version when ready
 // }
-// actions = the click callbacks: onToggle, onToggleRemoteAccess,
-// onCheckForUpdates, onRestartUpdate, onRestart, onQuit.
+// actions = the click callbacks: onOpenActivity, onOpenSettings,
+// onToggleRemoteAccess, onCheckForUpdates, onRestartUpdate,
+// onRestart, onQuit.
 function buildTrayMenuTemplate(state, actions) {
   return [
     // Status first: two disabled lines, version and bridge state,
     // in the same wording the settings window uses.
-    { label: `Muse ${state.version}`, enabled: false },
+    { label: `Muse Bridge ${state.version}`, enabled: false },
     { label: state.bridgeStatusLabel, enabled: false },
     { type: 'separator' },
-    // The toggle label states the action it will actually take.
-    { label: state.windowVisible ? 'Hide Muse' : 'Show Muse', click: actions.onToggle },
     {
       // Electron flips a checkbox item's checked before click
       // fires; the handler passes the item's new state through to
@@ -73,15 +69,19 @@ function buildTrayMenuTemplate(state, actions) {
       click: (menuItem) => actions.onToggleRemoteAccess(!!(menuItem && menuItem.checked)),
     },
     { type: 'separator' },
+    { label: 'Bridge Activity…', click: actions.onOpenActivity },
+    { label: 'Settings…', click: actions.onOpenSettings },
+    { type: 'separator' },
     updatesMenuItem(state, actions),
-    { label: 'Restart Muse', click: actions.onRestart },
+    { label: 'Restart Muse Bridge', click: actions.onRestart },
     { label: 'Quit', click: actions.onQuit },
   ];
 }
 
 function createTray(deps) {
   const {
-    onToggle,
+    onOpenActivity,
+    onOpenSettings,
     onToggleRemoteAccess,
     onCheckForUpdates,
     onRestartUpdate,
@@ -97,10 +97,11 @@ function createTray(deps) {
     buffer: fs.readFileSync(path.join(assetsDir, 'tray-32.png')),
   });
   const tray = new Tray(icon);
-  tray.setToolTip('Muse');
+  tray.setToolTip('Muse Bridge');
 
   const actions = {
-    onToggle,
+    onOpenActivity,
+    onOpenSettings,
     onToggleRemoteAccess,
     onCheckForUpdates,
     onRestartUpdate,
@@ -116,10 +117,9 @@ function createTray(deps) {
   }
   refreshMenu();
 
-  // Left-click toggles the main window — unconditionally, exactly
-  // the pre-0.5.3 behavior (0.5.5 removed the setting that could
-  // reroute it).
-  tray.on('click', onToggle);
+  // Left-click opens Settings — the daemon's one configuration
+  // surface, and the same thing a second launch does.
+  tray.on('click', onOpenSettings);
   return { tray, refreshMenu };
 }
 

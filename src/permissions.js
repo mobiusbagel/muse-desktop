@@ -1,7 +1,7 @@
-// Permission policy for the Local Bridge (Phase 2 groundwork).
+// Permission policy for the Local Bridge.
 // On first run, writes permissions.json into userData with every capability
-// defaulted to "ask" and no approved folders. Phase 2 will read this file
-// before serving any tool endpoint and prompt on "ask".
+// defaulted to "ask" and no approved folders. The dispatcher reads this
+// file before serving any tool call and prompts on "ask".
 'use strict';
 
 const fs = require('fs');
@@ -10,19 +10,15 @@ const path = require('path');
 const DEFAULT_POLICY = {
   version: 1,
   _note:
-    "The assistant folder (see settings.json: assistantFolder, default " +
-    '%USERPROFILE%\\Muse) is Muse\'s home turf: Phase 2 filesystem tools ' +
-    'will treat paths inside it as pre-approved scope. Anything outside it ' +
-    'needs the ask flow and an approvedFolders entry.',
+    'The assistant folder (see settings.json: assistantFolder, default ' +
+    '%USERPROFILE%\\Muse) is the pre-approved scope for the fs tools. ' +
+    'Anything outside it needs an approvedFolders entry. Capability keys ' +
+    'for methods removed in 0.8.0 (fs.delete, fs.move, app.launch, ' +
+    'process.list, process.kill) are ignored if present.',
   capabilities: {
     'fs.read': 'ask',
     'fs.write': 'ask',
     'fs.list': 'ask',
-    'fs.delete': 'ask',
-    'fs.move': 'ask',
-    'app.launch': 'ask',
-    'process.list': 'ask',
-    'process.kill': 'ask',
     'shell.run': 'ask',
     'screen.capture': 'ask',
     // Chrome control family (0.7.0). chrome.eval sits in
@@ -58,6 +54,30 @@ const DEFAULT_POLICY = {
 // explicitly remembered (shellAllowlist) runs without a prompt. That is
 // a list of individual commands, not a capability grant.
 const NEVER_ALLOW_CAPABILITIES = new Set(['shell.run', 'chrome.eval']);
+
+// Every capability this build knows, in display order (the settings
+// window's Permissions section renders exactly this list). Stale keys
+// in an older permissions.json — e.g. fs.delete from before 0.8.0 —
+// are not in it and are ignored everywhere: no method maps to them,
+// and the settings UI never renders or edits them.
+const CAPABILITIES = Object.keys(DEFAULT_POLICY.capabilities);
+
+const POLICY_MODES = ['ask', 'allow', 'deny'];
+
+// Validate a capability/mode pair from the settings UI before it is
+// persisted. Returns an error sentence, or null when the pair is
+// acceptable. A never-allow capability may not be set to "allow"
+// here either — the same rule the dispatcher enforces at decision
+// time, applied at the write surface so the file never claims a
+// silence the gate would not honor.
+function validateCapabilitySetting(capability, mode) {
+  if (!CAPABILITIES.includes(capability)) return `Unknown capability: ${capability}`;
+  if (!POLICY_MODES.includes(mode)) return `Unknown permission mode: ${mode}`;
+  if (mode === 'allow' && NEVER_ALLOW_CAPABILITIES.has(capability)) {
+    return `"${capability}" cannot be set to always allow.`;
+  }
+  return null;
+}
 
 // The mode a call actually runs under: a stored "allow" for a
 // never-allow capability is treated as "ask". Anything else passes
@@ -219,6 +239,9 @@ function addChromeEvalCommand(userDataPath, expression) {
 }
 
 module.exports = {
+  CAPABILITIES,
+  POLICY_MODES,
+  validateCapabilitySetting,
   ensurePermissionsPolicy,
   loadPolicy,
   setCapability,

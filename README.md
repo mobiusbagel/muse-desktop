@@ -1,176 +1,344 @@
-# Muse Desktop
+# Muse Bridge for Windows
 
-A standalone Windows desktop app for [muse.ai](https://muse.ai): a proper
-installed-feeling shell with a system tray icon, a global hotkey, and a
-local bridge that lets Muse work with files, apps, and commands on your
-PC — every action gated by a permission policy you control, with prompts
-on your PC, and a plain-language audit log of everything that happened.
+A headless tray daemon that serves a **local bridge**: permission-gated
+tools on this PC — shell commands, screenshots, scoped file access, and
+a dedicated Chrome window — that Muse can call over loopback, or over
+your Tailscale network when remote access is on. Every action is gated
+by a permission policy you control, with prompts on this PC and an
+audit log of everything that ran.
 
-- **App:** Electron shell loading `https://muse.ai` — your session
-  persists between launches, and the window remembers its size/position.
-- **appId:** `ai.muse.desktop`
+It is deliberately *not* a chat app. The official Muse app covers
+chat, general file access, GUI control, and your real browser; this
+daemon keeps only what that app cannot do. (Before 0.8.0 it was
+"Muse Desktop", a standalone shell for muse.ai; 0.8.0 removed the
+shell and renamed the app. Settings, permissions, the bridge token,
+the audit log, and the Chrome profile migrate automatically from the
+old `%APPDATA%\Muse` folder to `%APPDATA%\Muse Bridge` on first run —
+copied, never moved, so the old folder stays as a fallback.)
 
-## Features
+- **appId:** `ai.muse.desktop` · **Version:** 0.8.0 · **Author:** Kris
 
-- **Tray resident:** closing the window hides it to the tray. The tray
-  menu is the running app's cockpit: two status lines (the version,
-  and the bridge status in the same words the settings window uses),
-  a **Show Muse / Hide Muse** toggle that always labels the action
-  it will take, a **Remote Access** checkbox mirroring the settings
-  toggle, a state-aware updates item (**Check for Updates…** →
-  **Checking…** → **Restart to Update to \<version\>…**),
-  **Restart Muse**, and Quit.
-- **Jump List launcher:** right-clicking the app's taskbar icon offers
-  nine destinations — **Open Assistant Folder**,
-  **Assistant Folder & Storage…**, and **Bridge Activity…**, plus
-  jumps into Muse itself: **Ideas**, **Goals**, **Library** and
-  **Feed** navigate the main window to those sidebar sections, and
-  **Search** / **Settings** open Muse's overlays via their global
-  chords (Ctrl+K / Ctrl+,) once the page loads — which work cold
-  (the app starts straight at the destination) and route to the
-  running instance when the app is already open. Nothing is
-  duplicated between the tray menu and the Jump List.
-- **Global hotkey:** `Ctrl+Alt+M` shows/hides the window from anywhere.
-  Single instance: launching again just focuses the running app.
-- **Assistant folder:** Muse's home turf on your PC — a folder named
-  `Muse` (you pick where it lives; the app creates it) with `Workspace`
-  and `Shared` subfolders and a storage cap (default 10 GB). It can be
-  moved later from the settings window, with pre-checks, verified copy,
-  and rollback on failure.
-- **Local Bridge:** an HTTP API on `127.0.0.1:47631` with token auth,
-  exposing permission-gated tools: `fs.list`, `fs.read`, `fs.write`,
-  `fs.mkdir`, `fs.delete`, `fs.move`, `app.launch`, `process.list`, `process.kill`,
-  `shell.run`, `screen.capture` (a PNG screenshot of one display,
-  downscaled to at most 2560 px wide by default), and `screen.list`
-  (the connected displays — size, DPI scale factor and primary flag,
-  indexed to match `screen.capture`'s `displayIndex`), and the
-  `chrome.*` family (0.7.0): launch / status / close, tabs, navigate,
-  snapshot, click / press / type, and eval for a **dedicated Chrome
-  profile** driven over the DevTools Protocol — its debug port binds
-  loopback only, and the profile is separate from your everyday
-  Chrome. Filesystem tools are
-  scoped to the assistant folder (plus folders you explicitly approve);
-  every capability defaults to "ask" in `permissions.json`, and
-  `shell.run` can never be set to always-allow — its prompt shows the
-  exact command, every time; `chrome.eval` follows the same rule for
-  page scripts (an exact remembered script may run silently, nothing
-  broader). (`screen.capture` is a standard
-  capability: its prompt shows a one-line summary and offers
-  always-allow.)
-- **Bridge Activity:** a window (opened from the taskbar Jump List)
-  rendering the audit log in plain language, newest first — what ran,
-  what was allowed or refused, and why.
-- **Remote access (optional, off by default):** the bridge can also
-  listen on your machine's Tailscale address — never a LAN or public
-  address — with the same token and permission gates.
-- **Tray:** left-clicking the tray icon toggles the window. (A Tray
-  left-click setting existed in 0.5.3–0.5.4 and was removed in
-  0.5.5; the toggle is unconditional again.)
-- **In-app updates:** the app checks GitHub Releases, downloads the new
-  portable build, and verifies it **twice** before offering it: the
-  SHA-256 must match the release's `SHA256SUMS.txt`, **and** the
-  Authenticode signer's certificate fingerprint must match the pinned
-  Muse Desktop signing certificate. Either check failing deletes the
-  download and offers nothing. Applying an update replaces the portable
-  exe in place — and because the app writes that file itself, it
-  carries no Mark of the Web, so updates don't trip SmartScreen.
+## Getting it onto your PC
 
-## Install
+Two artifacts, built by the release pipeline (see BUILD_NOTES.md):
 
-**Recommended — the installer:** download `Muse-Setup-<version>.exe`
-from the [latest release](https://github.com/mobiusbagel/muse-desktop/releases/latest)
-and run it. It's a per-user install (no admin prompt) with Start Menu
-and desktop shortcuts, and it starts instantly — no portable
-extraction step. One wizard page asks where the **Muse folder**
-should live: pick a parent location and a `Muse` folder is created
-there. That choice is applied on the app's first run, so if you
-already have a Muse folder from the portable, pick *its* parent
-location to keep using it — and quit the portable first, since both
-builds share the same data.
+| Artifact | What it is |
+|---|---|
+| `Muse-Setup-<version>.exe` | Normal per-user installer. Asks where the Muse folder should live (see below); installs shortcuts named **Muse Bridge**. |
+| `Muse-Portable.exe` | Single file, no installation. Put it anywhere and double-click. The name is version-free — the Settings window shows the version. |
 
-**Or the portable:** download `Muse-Portable.exe` from the same
-release, put it anywhere (Desktop is fine), and double-click. (The
-portable's name is version-free; the Settings window shows the
-installed version.)
+**SmartScreen:** the build is signed with the project's own
+self-signed certificate (see **Code signing** below), but until that
+certificate is trusted on your PC, Windows still shows “This app is
+unrecognized” the first time. Click **More info → Run anyway**. After
+the one-time certificate install described below, the prompt goes
+away and the publisher reads **Muse Desktop**.
 
-### One-time certificate trust (and an honest SmartScreen note)
+## Code signing
 
-Release builds are Authenticode-signed with a **self-signed**
-code-signing certificate, CN **Muse Desktop** (SHA-256 fingerprint
-`0E:C7:DE:56:5D:F4:D6:70:32:07:47:5F:84:09:26:12:3D:03:BE:1B:8F:3D:38:C5:88:5F:22:D6:22:14:3B:DF`).
-A self-signed signature names a publisher, but Windows does not trust
-it until you install the public certificate once:
+The shipped executables are Authenticode-signed with the project's
+own self-signed code-signing certificate:
 
-1. Download `muse-signing-cert.cer` (attached to each release) and
-   check its fingerprint against the one above.
-2. Double-click it → **Install Certificate** → install it into
-   **Trusted Root Certification Authorities** and again into
-   **Trusted Publishers** (or use `certmgr.msc`).
+- **Certificate:** CN **Muse Desktop** (a deliberately neutral name,
+  kept across the 0.8.0 rename — the updater pins its fingerprint),
+  RSA 3072, code-signing EKU only, valid Oct 2026 – Oct 2036.
+  SHA-256 fingerprint:
+  `0E:C7:DE:56:5D:F4:D6:70:32:07:47:5F:84:09:26:12:3D:03:BE:1B:8F:3D:38:C5:88:5F:22:D6:22:14:3B:DF`
+- **Signatures** carry an RFC 3161 timestamp from DigiCert, so they
+  remain valid after the certificate itself expires.
+- **What is signed:** the app exe (`win-unpacked/Muse Bridge.exe`,
+  which is also the exe inside the portable), the portable `.exe`
+  itself, and the Setup exe. Signing is a pipeline stage
+  (`scripts/sign-exe.js`), after the resource stamp; see Development
+  below.
 
-Even then, be aware: SmartScreen also weighs download *reputation*,
-which a self-signed certificate cannot provide, so a browser-downloaded
-build may still show a prompt the first time (**More info → Run
-anyway**). What the signature does guarantee is tamper-evidence and a
-consistent publisher identity — and it is what the in-app updater
-verifies before it will offer you an update at all.
+**A self-signed signature is only meaningful once the PC trusts it.**
+Out of the box, Windows shows the same “unrecognized app” prompt as
+for an unsigned file — the signature just names a publisher
+(**Muse Desktop**) instead of “Unknown publisher”. To make it
+trusted, install the public certificate **once** on the PC:
 
-## Privacy model
+- The public cert is `signing/muse-signing-cert.cer` in this project
+  (check its fingerprint against the one above after copying it).
+- Install it into **Trusted Root Certification Authorities** and
+  **Trusted Publishers** (double-click the `.cer` → Install
+  Certificate, or `certmgr.msc`).
 
-- The muse.ai page runs with **no Node or desktop access**; all desktop
-  powers live in the main process and the local settings/activity pages.
-- The bridge listens on **loopback only** unless you turn on Tailscale
-  remote access (which binds only your Tailscale address).
-- Every bridge call requires the per-install token
-  (`%APPDATA%\Muse\bridge-token.txt`) and passes the permission policy;
-  prompts appear on your PC and time out to "deny" after 60 seconds.
-- Every call is appended to a local audit log
-  (`%APPDATA%\Muse\bridge-audit.log`) with a summary — paths, targets,
-  sizes, the captured dimensions for `screen.capture`, and (for
-  `shell.run`) the command itself — never file contents or image data.
-- The updater talks to `api.github.com` only, sends no token, and
-  verifies downloads as described above before offering anything.
+From then on, builds signed with this certificate open without the
+SmartScreen prompt. The private side of the certificate — the `.pfx`
+and its password, also in `signing/` — never leaves the build
+machine: `signing/` is not part of any public copy of this project,
+and if it ever were compromised, the fix is to generate a new
+certificate and trust that one instead.
 
-## Build from source
+## The assistant folder
+
+The **assistant folder** is the Bridge's home turf on your PC — the
+pre-approved scope for its file tools, and the working directory for
+`shell.run`:
+
+- Default location: `%USERPROFILE%\Muse` (e.g. `C:\Users\you\Muse`)
+- It contains exactly two subfolders:
+  - `Workspace` — Muse's working files and builds
+  - `Shared` — files you drop in for Muse
+
+**You never pick the assistant folder itself — you pick where it should
+live.** Every folder picker (installer, first run, move) asks for a
+*location*, and the app creates a folder named `Muse` there, with
+`Workspace` and `Shared` inside. The folder keeps the name `Muse`
+across the 0.8.0 rename; only the app and its data folder changed.
+
+How the location gets chosen, in order:
+
+1. **Installer:** the setup wizard has a page for it (Browse button,
+   pre-filled with your home folder). The choice is handed to the app via
+   `%APPDATA%\Muse Bridge\assistant-folder.txt`, which the app folds into
+   its settings on first run and then deletes. Update installs never
+   re-ask: if settings exist in either the new or the pre-rename data
+   folder, the page is skipped.
+2. **Portable:** on first run the app asks with a small dialog —
+   **Choose location…** or **Use default**. It only asks once.
+3. **Any time later:** tray icon → **Settings…** → **Move folder…**.
+
+The current choice lives in **`%APPDATA%\Muse Bridge\settings.json`**:
+
+```json
+{ "assistantFolder": "C:\\Users\\you\\Muse", "bridgeRemoteAccess": false, "autoCheckUpdates": true, "startAtLogon": true }
+```
+
+Moving is built to be boring and safe: you pick a parent location,
+confirm the full destination path, and the move is rename-or-copy with
+verification, progress, cancel, and rollback — the setting flips only
+after a verified copy, and the old folder is deleted last. While a
+move runs, the bridge reports `storage: "moving"` and the file/shell/
+screen tools refuse. Every attempt is logged to
+`%APPDATA%\Muse Bridge\moves.log`.
+
+## Everyday behavior
+
+- **Tray-resident, no main window.** The tray menu is the cockpit:
+  two disabled status lines (**Muse Bridge \<version\>** and the
+  bridge status), a **Remote Access** checkbox, **Bridge
+  Activity…**, **Settings…**, the updates item (**Check for
+  Updates…** / **Checking…** / **Restart to Update to
+  \<version\>…**), **Restart Muse Bridge**, and **Quit**. The menu
+  is rebuilt from live state on every change, so its labels are
+  always true. Left-clicking the icon opens Settings; launching
+  the app a second time does the same (single instance).
+- **Start at logon** is on by default (Settings toggle), so the
+  bridge is up when you need it. Portable runs register the
+  portable exe itself, not its temp extraction.
+- **Settings window** (tray → **Settings…**): assistant folder +
+  Move, Remote access with its one-line bridge status, Start at
+  logon, a **Permissions** section (every capability's
+  Ask / Always allow / Deny, plus approved folders), and Updates.
+  Controls and one-line state only — no explanatory prose.
+- **Bridge Activity window** (tray → **Bridge Activity…**): the
+  audit log as plain-language lines, newest first (last 200),
+  including tailnet bind/unbind events. A viewer only — it cannot
+  edit or delete the log.
+
+## Updates
+
+The app updates itself from **GitHub Releases** of the public repo
+(`mobiusbagel/muse-desktop`):
+
+- **Check:** once shortly after launch (gated by the **Check for
+  updates automatically** setting, default on), from the tray, or
+  from Settings' **Check now**.
+- **Download:** a strictly-newer release's `Muse-Portable.exe`
+  (installed runs: `Muse-Setup-<version>.exe` — artifact names are
+  unchanged by the 0.8.0 rename, so older builds update into it)
+  and `SHA256SUMS.txt` are fetched into
+  `%APPDATA%\Muse Bridge\updates\`.
+- **Verify (fail-closed, both required):** the exe's SHA-256 must
+  match its line in `SHA256SUMS.txt`, **and** the Authenticode
+  signer fingerprint must equal the pinned certificate above. Any
+  failure deletes the download, writes an audit-log line, and
+  offers nothing.
+- **Apply:** portable runs self-swap via a WMI-launched script
+  (survives the app exiting), keeping one previous generation that
+  Settings can restore; installed runs launch the verified
+  installer, which updates in place. **Later** keeps the verified
+  file; the offer returns on the next launch's check.
+
+## Permissions policy
+
+On first run the app writes **`%APPDATA%\Muse Bridge\permissions.json`**:
+every capability defaults to `"ask"`, and `approvedFolders` starts
+empty. The file is re-read on every bridge call, so edits (by hand or
+in Settings → Permissions) take effect immediately. Two capabilities
+can never be set to `"allow"`: `shell.run` and `chrome.eval` — see
+below. Capability keys for methods removed in 0.8.0 (`fs.delete`,
+`fs.move`, `app.launch`, `process.list`, `process.kill`) are ignored
+if an older file still carries them.
+
+## Local Bridge
+
+The app runs an HTTP server on **127.0.0.1:47631**. By default that is
+the only listener — nothing is exposed to the network. Turning on
+**Remote access** adds a second listener on this machine's Tailscale
+address; both listeners serve the same handler, with the same auth
+and permission gates.
+
+### Authentication
+
+On first run the app generates a random per-install token in
+**`%APPDATA%\Muse Bridge\bridge-token.txt`**. `POST /rpc` and
+`GET /storage` require it as the `X-Bridge-Token` header; without it
+they return 401. `GET /health` stays open so liveness checks need no
+secret.
+
+### Endpoints
+
+- `GET /health` → `{ "app": "Muse Bridge", "version": "0.8.0", "bridge": "live", "storage": "ok" }`
+  (`storage` becomes `"moving"` during a folder move)
+- `GET /storage` *(token required)* → `{ folder, usedBytes }`
+- `POST /rpc` *(token required)* — JSON body `{ "method": "...", "params": { ... } }`,
+  response `{ "ok": true, "result": ... }` or `{ "ok": false, "error": { "code", "message" } }`.
+  Request bodies are capped at 10 MB.
+
+### Tools (16)
+
+| Method | Params | Capability | Notes |
+|---|---|---|---|
+| `fs.list` | `path` | `fs.list` | Entries with name / type / size / createdAt / modifiedAt. `path` may be omitted (= assistant folder). |
+| `fs.read` | `path` | `fs.read` | Text content. Files over **1 MB** are refused (`too_large`). |
+| `fs.write` | `path`, `content` | `fs.write` | Creates parent folders (inside scope only). |
+| `shell.run` | `command`, `timeoutMs` (optional) | `shell.run` | Runs a command in PowerShell (`-NoProfile -NonInteractive`), working directory = the assistant folder. Returns `stdout`, `stderr`, `exitCode`, `timedOut`, `truncated`. Timeout defaults to 30 s, hard-capped at 120 s (the process tree is killed on timeout); each stream is capped at 64 KB. **Always prompts — see below.** |
+| `screen.capture` | `displayIndex` (optional), `maxWidth` (optional) | `screen.capture` | Screenshot of one display as PNG: `{ format, width, height, displayIndex, dataBase64 }`. `displayIndex` defaults to 0; `maxWidth` defaults to 2560 (downscale only, never upscale). A standard capability: a stored `"allow"` is honored. |
+| `screen.list` | — | `screen.capture` | The connected displays: `{ displays: [{ index, width, height, scaleFactor, isPrimary }], count }`. `index` is the `displayIndex` `screen.capture` takes. |
+| `chrome.launch` / `chrome.status` / `chrome.close` | `url` (launch, optional) | `chrome.launch` | Drive a **dedicated** Chrome profile (`%APPDATA%\Muse Bridge\chrome-profile`) over the DevTools Protocol. Debug port is loopback-only, OS-assigned; the window is always visible, never headless; your real Chrome is never touched. |
+| `chrome.tabs` | `action`, `url`, `targetId` | `chrome.tabs` | List / open / activate / close tabs. |
+| `chrome.navigate` | `url` or `action` | `chrome.navigate` | Go to a URL, or back / forward / reload. |
+| `chrome.snapshot` | `screenshot` (optional) | `chrome.snapshot` | The page as structured text — interactive elements with ids, page text capped at 20k chars. Password fields report type only, never values. |
+| `chrome.click` / `chrome.press` | `id` or `selector` / `key` | `chrome.act` | Real input events on real elements. |
+| `chrome.type` | `id` or `selector`, `text`, `clear` | `chrome.type` | The prompt shows exactly what will be typed; the audit log records only the target and character count. |
+| `chrome.eval` | `expression` | `chrome.eval` | Run a script in the page. **Gated exactly like `shell.run`.** |
+
+Relative paths are resolved against the assistant folder.
+
+### How a call is gated
+
+1. **Scope (fs tools):** the path is resolved (symlinks and `..`
+   included) and must land inside the assistant folder or an
+   `approvedFolders` entry, or the call is refused with
+   `scope_refused` — policy never gets a say. (`shell.run` is
+   deliberately **not** path-scoped: a command has no single path.
+   Its controls are the prompt and the audit log.)
+2. **Moving:** while an assistant-folder move is in progress, fs
+   tools, `shell.run`, `screen.capture` and `screen.list` refuse
+   with `storage_moving`.
+3. **Policy:** the capability's entry in `permissions.json`
+   decides — `"allow"` runs it, `"deny"` refuses it
+   (`permission_denied`), `"ask"` opens the permission prompt.
+
+### The permission prompt
+
+On `"ask"`, a small always-on-top window appears **on this PC**
+naming the capability and the exact path / command / script
+requested, with **Allow once** and **Deny** buttons and a
+**remember** checkbox. No answer within **60 seconds** counts as a
+denial, as does closing the window.
+
+**`shell.run` and `chrome.eval` are stricter, by design.** The prompt
+shows the **exact command/script string** in a scrollable monospace
+block (fully viewable, never truncated), and the capability can
+never run on a stored `"allow"` — the dispatcher coerces it to
+`"ask"` at decision time. The one exception is per-string: checking
+**remember** stores that one exact string (`shellAllowlist` /
+`chromeEvalAllowlist` in `permissions.json`), and a byte-identical
+repeat runs silently. Change one character and it asks again. A
+stored `"deny"` still beats the list.
+
+### Audit log
+
+Every `/rpc` call appends one JSON line to
+**`%APPDATA%\Muse Bridge\bridge-audit.log`**: timestamp, method, a
+summary of the params (paths and write sizes — **never file
+contents**), the decision (`allow`, `allowlist`, `ask-granted`,
+`ask-denied`, `ask-timeout`, `deny`, `scope-refused`,
+`storage-moving`, `unknown-method`) and the outcome. Rejected-token
+calls are logged too, with method `null`. The deliberate exceptions
+to "never contents": for `shell.run` / `chrome.eval` the summary
+**is** the command/expression (capped at 500 characters) — it is the
+action itself. Tailnet bind/unbind events are logged as app events.
+The tray's **Bridge Activity…** window renders this log in plain
+language.
+
+## Remote access (Tailscale)
+
+Settings → **Remote access (Tailscale)** (or the tray checkbox).
+Default **off**.
+
+- **Off:** the bridge listens on `127.0.0.1:47631` only — this PC.
+- **On:** the bridge *additionally* listens on this machine's
+  Tailscale IPv4 address (same port) — the `100.64.x.x`–`100.127.x.x`
+  address Tailscale assigns. It never binds a LAN or public address,
+  and never a wildcard.
+- **Auto-rebind (0.8.0):** while remote access is on, the app
+  re-probes every 15 seconds. If Tailscale comes up after the app,
+  the tailnet listener binds itself — no restart, no toggle. If the
+  address changes, the listener moves; if it disappears, the
+  listener drops cleanly. Bind/unbind events land in the audit log
+  and Bridge Activity.
+- The status line always shows the current state:
+  `Bridge: this PC only` · `Bridge: Tailscale — 100.x.y.z:47631` ·
+  and, when no Tailscale address can be bound, the reason:
+  `Bridge: Tailscale not connected` / `not running` /
+  `not installed`.
+- Toggling applies immediately — the listeners rebind, no relaunch.
+- Nothing about the gates changes: `/rpc` and `/storage` still
+  require the `X-Bridge-Token` on **every** listener.
+
+**Windows Firewall:** the first time the app listens beyond loopback,
+Windows may ask whether to allow it. Allow it — the listener is bound
+only to the Tailscale address, so the opening reaches your Tailscale
+network and nothing else.
+
+## Development
 
 ```bash
 npm install     # Electron 45 + electron-builder 26 (pinned)
 npm start       # run the app from source
-npm test        # test suite (plain Node, tests/run-tests.js)
-npm run pack    # unpacked app dir (dist/win-unpacked)
-npm run dist:portable   # portable single-file exe from the packed dir
-npm run dist:setup      # NSIS installer from the packed dir (Windows)
-npm run dist    # NSIS installer from source (needs Windows or Wine)
+npm test        # gate/scope/auth + daemon test suite (plain Node, tests/run-tests.js)
+npm run dist    # NSIS installer (needs Windows or Wine — see BUILD_NOTES.md)
+npm run pack    # stage 1: unpacked app dir (dist/win-unpacked)
+npm run stamp   # stage 1.5: stamp dist/win-unpacked/Muse Bridge.exe (name/version/icon resources, scripts/stamp-exe.js)
+npm run dist:portable   # stage 2: portable single-file exe, built from the stamped prepackaged folder
+npm run dist:setup      # NSIS installer from the stamped prepackaged folder
+npm run verify:portable   # stage 3 (fail-safe): extract the final portable and assert its inner exe carries the stamp (icon bytes, FileDescription, FileVersion)
+npm run sign:inner    # stage 1.75: Authenticode-sign dist/win-unpacked/Muse Bridge.exe (scripts/sign-exe.js, needs osslsigncode + signing/)
+npm run sign:outer    # stage 3.5: Authenticode-sign the finished portable exe
+npm run sign:setup    # Authenticode-sign the Setup exe
+npm run release   # pack → stamp → sign:inner → dist:portable → verify:portable → sign:outer
+npm run icons   # rebuild the icon set from assets/muse-logo-source.ico (scripts/make-icons.py, needs Python 3 + Pillow)
 ```
 
-Releases are built by **GitHub Actions**: pushing a `v*` tag runs
-`.github/workflows/release.yml` on a Windows runner — test, build,
-sign, verify, publish — producing `Muse-Portable.exe`,
-`Muse-Setup-<version>.exe`, `SHA256SUMS.txt`, and the public signing
-cert, with the body taken from `RELEASE_NOTES.md`. Before anything
-publishes, each artifact's signer fingerprint is checked against the
-constant pinned in `src/updater.js` (`scripts/verify-signature.ps1`) —
-the same test the in-app updater applies to a download.
+Project layout: `src/main.js` (daemon lifecycle, tray, single
+instance, bridge listeners + tailnet auto-rebind, start-at-logon),
+`src/tray.js` (pure menu template + tray), `src/bridge.js` (HTTP
+server + token auth), `src/bridgeNetwork.js` (Tailscale address
+selection, bridge status strings, rebind decision),
+`src/tailscaleProbe.js` (Windows Tailscale client probes for the
+status line), `src/rpc.js` (permission gate + tool implementations),
+`src/permissions.js` (policy file + capability list),
+`src/promptService.js` + `src/prompt/` (permission-prompt window),
+`src/bridgeAuth.js` (per-install token), `src/bridgeAudit.js`
+(audit log), `src/bridgeActivity.js` (audit-log parser/formatter) +
+`src/activityWindow.js` + `src/activity/` (Bridge Activity page),
+`src/settings.js`, `src/assistantFolder.js`, `src/moveFolder.js`
+(relocation engine), `src/settingsWindow.js` + `src/settings/`
+(settings page), `src/settingsHandlers.js`, `src/screenCapture.js`,
+`src/chromeControl.js` (dedicated-Chrome DevTools control),
+`src/userDataMigration.js` (0.8.0 rename migration),
+`src/updater.js` (GitHub-Releases updater: check / download / dual
+verification / WMI-launched self-swap + apply log),
+`src/restartApp.js`, `src/formatBytes.js`, `tests/run-tests.js`,
+`scripts/stamp-exe.js`, `scripts/sign-exe.js`,
+`scripts/verify-portable.js`, `signing/` (the code-signing
+certificate's private half + public cert — never published),
+`public-tree/` (the staged public repo content),
+`build/installer.nsh` (NSIS folder-picker page).
 
-The local equivalent of the pipeline is
-`pack → stamp → sign:inner → dist:portable → verify:portable → sign:outer`
-(`npm run release`), then `npm run dist:setup` + `npm run sign:setup`
-for the installer. Signing reads the certificate and password from the
-environment when set (`MUSE_SIGN_PFX`, `MUSE_SIGN_PASSWORD` — the
-workflow feeds them from the repository secrets
-`MUSE_SIGN_PFX_BASE64` and `MUSE_SIGN_PASSWORD`) and otherwise from
-`signing/` (gitignored): `muse-signing.pfx`, `pfx-password.txt`, and
-`muse-signing-cert.pem`. On Linux it drives
-[osslsigncode](https://github.com/mtrojnar/osslsigncode); on Windows,
-signtool from the Windows SDK.
-Unsigned builds work fine; only signing and the release fail-safe care.
-
-**Forks:** the updater pins the Muse Desktop signer's fingerprint in
-`src/updater.js` (`PINNED_SIGNER_FINGERPRINT256`). If you sign with
-your own certificate, change that constant to your cert's SHA-256
-fingerprint, or your builds will (correctly) refuse their own updates.
-A few tests exercise the real certificate and the signed release
-artifact; they skip cleanly when `signing/` or `dist/` are absent.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+Release history lives in BUILD_NOTES.md.
