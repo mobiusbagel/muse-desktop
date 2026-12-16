@@ -36,9 +36,10 @@ async function init() {
     // The detail IS the exact command: render it as a scrollable
     // monospace block, fully viewable, never truncated.
     detailEl.classList.add('command');
-    // 0.6.1: shell.run has no capability-level "always allow" — the
-    // checkbox remembers THIS EXACT COMMAND ONLY (a shellAllowlist
-    // entry). Any different command prompts again.
+    // 0.6.1: the checkbox remembers THIS EXACT COMMAND ONLY (a
+    // shellAllowlist entry). Any different command prompts again.
+    // (The blanket shell "allow" added in 0.8.2 lives in Settings,
+    // never on this checkbox.)
     rememberLabel.textContent =
       'Remember this exact command — allow it without asking from now on (any different command still asks)';
   }

@@ -22,7 +22,7 @@ const DEFAULT_POLICY = {
     'shell.run': 'ask',
     'screen.capture': 'ask',
     // Chrome control family (0.7.0). chrome.eval sits in
-    // NEVER_ALLOW_CAPABILITIES below, with shell.run.
+    // NEVER_ALLOW_CAPABILITIES below.
     'chrome.launch': 'ask',
     'chrome.tabs': 'ask',
     'chrome.navigate': 'ask',
@@ -33,9 +33,11 @@ const DEFAULT_POLICY = {
   },
   approvedFolders: [],
   // Exact shell command strings the user chose to remember (0.6.1).
-  // shell.run has NO capability-level "allow" — this list is the only
-  // way a command runs without a prompt, and only when the incoming
-  // command is byte-identical to an entry.
+  // A command on this list runs without a prompt when the incoming
+  // command is byte-identical to an entry. Since 0.8.2 the shell.run
+  // capability itself can also be set to "allow" in Settings (the
+  // blanket toggle) — the prompt's remember checkbox still only ever
+  // adds exact commands here.
   shellAllowlist: [],
   // Same idea for chrome.eval (0.7.0): exact page-script expressions
   // the user chose to remember. chrome.eval has NO capability-level
@@ -44,16 +46,27 @@ const DEFAULT_POLICY = {
 };
 
 // Capabilities that can NEVER run on a stored capability-level "allow"
-// (0.4.0). A shell command is arbitrary code, so the CAPABILITY is never
-// silent: the dispatcher coerces a stored "allow" for these to "ask" at
-// decision time (effectivePolicyMode), and prompt answers for them are
-// stripped of any capability-level "always allow"
+// (0.4.0). The dispatcher coerces a stored "allow" for these to "ask"
+// at decision time (effectivePolicyMode), and prompt answers for them
+// are stripped of any capability-level "always allow"
 // (sanitizePromptAnswer) — so even a hand-edited permissions.json or a
-// prompt bug cannot make the capability silent. The one exception,
-// added in 0.6.1, is per-command: an exact command string the user
-// explicitly remembered (shellAllowlist) runs without a prompt. That is
-// a list of individual commands, not a capability grant.
-const NEVER_ALLOW_CAPABILITIES = new Set(['shell.run', 'chrome.eval']);
+// prompt bug cannot make the capability silent. The one exception is
+// per-command: an exact string the user explicitly remembered
+// (chromeEvalAllowlist) runs without a prompt. That is a list of
+// individual scripts, not a capability grant.
+//
+// shell.run was in this set from 0.4.0 until 0.8.2, when the user
+// explicitly chose a blanket always-allow toggle for shell in
+// Settings (prompt fatigue during maintenance outweighed the guard).
+// chrome.eval stays: no such ruling was made for it.
+const NEVER_ALLOW_CAPABILITIES = new Set(['chrome.eval']);
+
+// Capabilities whose prompt "remember" checkbox buys an exact-string
+// allowlist entry instead of a capability-level "allow" (0.6.1/0.7.0).
+// shell.run stays here even after 0.8.2: the blanket grant is a
+// deliberate Settings flip, never a side effect of ticking a box on
+// one command's prompt.
+const COMMAND_REMEMBER_CAPABILITIES = new Set(['shell.run', 'chrome.eval']);
 
 // Every capability this build knows, in display order (the settings
 // window's Permissions section renders exactly this list). Stale keys
@@ -93,10 +106,12 @@ function effectivePolicyMode(capability, mode) {
 // differs by capability:
 //   - normal capability: remember -> capability-level "allow"
 //     (alwaysAllow=true, persisted via setCapability);
-//   - never-allow capability (shell.run): the capability-level half is
-//     forced OFF, always — remember survives only as a per-command
-//     intent, which the dispatcher turns into a shellAllowlist entry
-//     for the exact command that was just approved.
+//   - command-remember capability (shell.run, chrome.eval): the
+//     capability-level half is forced OFF, always — remember survives
+//     only as a per-command intent, which the dispatcher turns into
+//     an allowlist entry for the exact string just approved. (For
+//     shell.run the blanket "allow" exists since 0.8.2, but only via
+//     Settings, never via this checkbox.)
 function sanitizePromptAnswer(capability, answer) {
   // (Either flag counts: the prompt layer materializes both fields, so
   // a legacy alwaysAllow-only answer must not be shadowed by a
@@ -104,7 +119,7 @@ function sanitizePromptAnswer(capability, answer) {
   const remember = Boolean(answer && (answer.remember || answer.alwaysAllow));
   return {
     allowed: Boolean(answer && answer.allowed),
-    alwaysAllow: remember && !NEVER_ALLOW_CAPABILITIES.has(capability),
+    alwaysAllow: remember && !COMMAND_REMEMBER_CAPABILITIES.has(capability),
     remember,
     ...(answer && answer.timedOut ? { timedOut: true } : {}),
   };
@@ -252,6 +267,7 @@ module.exports = {
   policyFilePath,
   DEFAULT_POLICY,
   NEVER_ALLOW_CAPABILITIES,
+  COMMAND_REMEMBER_CAPABILITIES,
   effectivePolicyMode,
   sanitizePromptAnswer,
 };

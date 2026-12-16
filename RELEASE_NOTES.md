@@ -1,3 +1,14 @@
+# Muse Bridge 0.8.2
+
+- **Blanket always-allow for shell commands.** Settings → Permissions
+  now offers "allow" for shell commands, like every other capability.
+  Flip it and shell commands run without prompts (still audit-logged).
+  The prompt's remember checkbox is unchanged: it still remembers
+  only the exact command shown. chrome.eval keeps its stricter rule.
+- **Logon entry repoints itself.** If the start-at-logon entry points
+  at a different copy of the app (e.g. the portable after installing),
+  startup now re-registers it for the copy actually running.
+
 # Muse Bridge 0.8.1
 
 - **Permission prompt button renamed.** "Allow once" is now just

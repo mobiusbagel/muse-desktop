@@ -231,11 +231,20 @@ function startTailnetPoll() {
 // next logon. Windows only; the daemon ships for Windows.
 function applyStartAtLogon(enabled) {
   if (process.platform !== 'win32') return;
+  const exePath = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
   try {
-    app.setLoginItemSettings({
-      openAtLogin: !!enabled,
-      path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath,
-    });
+    if (enabled) {
+      // Electron does not reliably repoint an existing login item at
+      // a new path (observed 2026-12-15: portable registration
+      // survived the installed daemon's first launch). If the item
+      // is not registered for THIS exe, clear it first, then set.
+      if (!app.getLoginItemSettings({ path: exePath }).openAtLogin) {
+        app.setLoginItemSettings({ openAtLogin: false, path: exePath });
+        app.setLoginItemSettings({ openAtLogin: true, path: exePath });
+      }
+    } else {
+      app.setLoginItemSettings({ openAtLogin: false, path: exePath });
+    }
     console.log(`[startup] start at logon ${enabled ? 'enabled' : 'disabled'}`);
   } catch (err) {
     console.error('[startup] could not set login item:', err.message);

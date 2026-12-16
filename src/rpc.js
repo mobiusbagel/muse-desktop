@@ -56,7 +56,7 @@ const {
   isShellCommandAllowed,
   addChromeEvalCommand,
   isChromeEvalAllowed,
-  NEVER_ALLOW_CAPABILITIES,
+  COMMAND_REMEMBER_CAPABILITIES,
   effectivePolicyMode,
   sanitizePromptAnswer,
 } = require('./permissions');
@@ -700,9 +700,9 @@ function createRpcHandler(deps) {
       }
 
       // Effective mode: a stored "allow" for a never-allow capability
-      // (shell.run) is coerced to "ask" HERE, at decision time — the
-      // file on disk is never trusted to make the shell.run CAPABILITY
-      // silent.
+      // (chrome.eval) is coerced to "ask" HERE, at decision time.
+      // shell.run left that set in 0.8.2 (user-chosen blanket toggle),
+      // so a stored shell "allow" is honored as-is.
       let mode = effectivePolicyMode(capability, policy.capabilities[capability] || 'ask');
       // 0.6.1: the single exception to "shell.run always asks" is a
       // command the user explicitly remembered. The match is against
@@ -739,10 +739,10 @@ function createRpcHandler(deps) {
             method,
             detail: promptDetail(method, params, canonicalTarget),
             // What the prompt's "remember my choice" checkbox buys:
-            // 'capability' = a stored policy "allow" (never offered
-            // for shell.run); 'command' = this exact string goes on
-            // the shell allowlist.
-            rememberScope: NEVER_ALLOW_CAPABILITIES.has(capability) ? 'command' : 'capability',
+            // 'capability' = a stored policy "allow"; 'command' =
+            // this exact string goes on the allowlist (shell.run and
+            // chrome.eval — the blanket shell grant is Settings-only).
+            rememberScope: COMMAND_REMEMBER_CAPABILITIES.has(capability) ? 'command' : 'capability',
           }),
         );
         if (!answer.allowed) {

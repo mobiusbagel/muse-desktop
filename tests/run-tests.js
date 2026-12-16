@@ -1006,9 +1006,11 @@ function shellPolicy(env, mode) {
   env.writePolicy(policy);
 }
 
-test('0.4.0 permissions: effectivePolicyMode coerces a stored allow for shell.run only', () => {
-  assert.ok(NEVER_ALLOW_CAPABILITIES.has('shell.run'));
-  assert.strictEqual(effectivePolicyMode('shell.run', 'allow'), 'ask');
+test('0.4.0/0.8.2 permissions: effectivePolicyMode coerces a stored allow for chrome.eval only', () => {
+  assert.ok(NEVER_ALLOW_CAPABILITIES.has('chrome.eval'));
+  assert.strictEqual(NEVER_ALLOW_CAPABILITIES.has('shell.run'), false, 'shell.run left the never-allow set in 0.8.2');
+  assert.strictEqual(effectivePolicyMode('chrome.eval', 'allow'), 'ask');
+  assert.strictEqual(effectivePolicyMode('shell.run', 'allow'), 'allow', 'blanket shell allow is honored since 0.8.2');
   assert.strictEqual(effectivePolicyMode('shell.run', 'ask'), 'ask');
   assert.strictEqual(effectivePolicyMode('shell.run', 'deny'), 'deny');
   assert.strictEqual(effectivePolicyMode('fs.read', 'allow'), 'allow');
@@ -1078,9 +1080,9 @@ test('0.6.1: other capabilities get capability-scoped remember in the payload', 
   assert.strictEqual(seen.rememberScope, 'capability');
 });
 
-test('0.4.0 shell.run: a stored "allow" still prompts (coerced at decision time)', async () => {
+test('0.8.2 shell.run: a stored "allow" runs silently (blanket toggle)', async () => {
   const env = makeEnv();
-  shellPolicy(env, 'allow'); // hand-edited file tries to make shell.run silent
+  shellPolicy(env, 'allow'); // the Settings blanket toggle, persisted
   let prompts = 0;
   const rpc = makeHandler(env, {
     prompt: async () => {
@@ -1090,8 +1092,8 @@ test('0.4.0 shell.run: a stored "allow" still prompts (coerced at decision time)
     runShell: async () => OK_SHELL_RESULT,
   });
   await rpc('shell.run', { command: 'echo hi' });
-  assert.strictEqual(prompts, 1, 'stored allow must NOT skip the prompt for shell.run');
-  assert.strictEqual(env.auditEntries().at(-1).decision, 'ask-granted');
+  assert.strictEqual(prompts, 0, 'stored allow skips the prompt for shell.run since 0.8.2');
+  assert.strictEqual(env.auditEntries().at(-1).decision, 'allow');
 });
 
 test('0.6.1 shell.run: a remembered answer allowlists the EXACT command only — capability stays "ask"', async () => {
@@ -3936,7 +3938,7 @@ test('0.8.0 permissions: validateCapabilitySetting guards the settings write sur
   assert.strictEqual(validateCapabilitySetting('fs.read', 'ask'), null);
   assert.strictEqual(validateCapabilitySetting('shell.run', 'ask'), null);
   assert.strictEqual(validateCapabilitySetting('shell.run', 'deny'), null);
-  assert.ok(validateCapabilitySetting('shell.run', 'allow'), 'shell.run can never be set to allow');
+  assert.strictEqual(validateCapabilitySetting('shell.run', 'allow'), null, 'shell.run blanket allow is settable since 0.8.2');
   assert.ok(validateCapabilitySetting('chrome.eval', 'allow'), 'chrome.eval can never be set to allow');
   assert.ok(validateCapabilitySetting('fs.delete', 'ask'), 'removed capabilities are unknown');
   assert.ok(validateCapabilitySetting('fs.read', 'sometimes'), 'unknown modes are refused');
@@ -4090,7 +4092,8 @@ test('0.8.0 wiring: daemon main — migration first, login item, rebind poll, no
   // Start at logon: applied at startup and via the settings hook;
   // portable runs register the portable exe, not the temp extraction.
   assert.ok(main.includes('app.setLoginItemSettings({'), 'the login item is set from main');
-  assert.ok(main.includes('path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath'), 'portable runs register the portable exe');
+  assert.ok(main.includes('const exePath = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath'), 'portable runs register the portable exe');
+  assert.ok(main.includes('app.getLoginItemSettings({ path: exePath })'), 'login item repoint check (0.8.2)');
   assert.ok(main.includes('applyStartAtLogon(settings.startAtLogon !== false)'), 'applied at startup from the setting');
   assert.ok(main.includes('applyStartAtLogon: (enabled) => applyStartAtLogon(enabled)'), 'the settings toggle reaches main');
   // Auto-rebind poll.

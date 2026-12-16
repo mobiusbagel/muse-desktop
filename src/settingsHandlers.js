@@ -76,7 +76,7 @@ function registerSettingsHandlers(ipcMain, context) {
   // with its stored mode, read fresh from permissions.json so the
   // window shows what the gate will actually do. Stale keys for
   // removed methods are not rendered (CAPABILITIES is the list).
-  // neverAllow tells the page not to offer "allow" for shell.run /
+  // neverAllow tells the page not to offer "allow" for
   // chrome.eval.
   const permissionRows = () => {
     const policy = loadPolicy(context.userDataPath);
