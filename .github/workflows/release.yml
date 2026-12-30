@@ -1,19 +1,30 @@
-# Release pipeline (0.6.0).
+# Release pipeline (1.0, the Go rebuild).
 #
-# Pushing a version tag (v*) builds, signs, verifies and publishes a
-# full GitHub release: Muse-Portable.exe, Muse-Setup-<version>.exe,
-# SHA256SUMS.txt and the public signing cert. A manual dispatch run
-# does everything except publish, and leaves the same files as run
-# artifacts for inspection.
+# Replaces the 0.6.0–0.8.x Electron pipeline (npm/electron-builder/
+# NSIS/signtool). The 1.0 build is a single bash script,
+# scripts/build-release.sh, which cross-compiles the service and
+# companion (windows/amd64), Authenticode-signs all three
+# executables with osslsigncode, verifies each signature against
+# the fingerprint the in-app updater pins (tools/fpcheck runs the
+# updater's own extractor), stages the payload, builds the
+# single-file installer, and writes out/SHA256SUMS.txt. It runs
+# on Linux — the same environment the 1.0.0 release was built in.
 #
-# Signing uses two repository secrets:
+# Pushing a version tag (v*) builds, signs, verifies and publishes
+# a GitHub release carrying exactly the two assets the 1.0
+# updater contract requires:
+#   Muse-Bridge-Setup-<version>.exe
+#   SHA256SUMS.txt
+# A manual dispatch run does everything except publish, and
+# leaves the out/ files as run artifacts for inspection.
+#
+# Signing uses two repository secrets (unchanged from 0.8.x):
 #   MUSE_SIGN_PFX_BASE64  base64 of the code-signing .pfx
 #   MUSE_SIGN_PASSWORD    the .pfx password
-# scripts/sign-exe.js reads them through its MUSE_SIGN_PFX /
-# MUSE_SIGN_PASSWORD environment contract and drives signtool on
-# Windows. The fingerprint gate before publishing applies the exact
-# test the in-app updater applies to a download: signer fingerprint
-# equals the constant pinned in src/updater.js, timestamp present.
+# The script's contract is file-based — signing/muse-signing.pfx
+# and signing/pfx-password.txt — so the materialize step writes
+# the secrets to exactly those paths (signing/ is git-ignored and
+# never committed; the local custody copy stays on the build VM).
 name: Release
 
 "on":
@@ -31,96 +42,60 @@ concurrency:
 
 jobs:
   release:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      MUSE_SIGN_PASSWORD: ${{ secrets.MUSE_SIGN_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-go@v5
         with:
-          node-version: 22
-          cache: npm
+          go-version-file: go.mod
+          cache: true
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install osslsigncode
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osslsigncode
+
+      - name: Guard - tag matches bridge.Version
+        if: github.ref_type == 'tag'
+        run: |
+          ver="$(sed -n 's/.*const Version = "\([^"]*\)".*/\1/p' internal/bridge/bridge.go | head -1)"
+          if [ "v$ver" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match bridge.Version ($ver)" >&2
+            exit 1
+          fi
+          echo "Tag matches bridge.Version: v$ver"
 
       - name: Test
-        run: npm test
-
-      - name: Guard - tag matches package.json version
-        if: github.ref_type == 'tag'
-        shell: pwsh
         run: |
-          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
-          $want = "v$($pkg.version)"
-          if ($env:GITHUB_REF_NAME -ne $want) {
-            throw "Tag $env:GITHUB_REF_NAME does not match package.json version ($want)"
-          }
-          Write-Host "Tag matches package.json: $want"
+          go vet ./...
+          go test ./...
 
       - name: Materialize signing certificate
-        shell: pwsh
         env:
           MUSE_SIGN_PFX_BASE64: ${{ secrets.MUSE_SIGN_PFX_BASE64 }}
+          MUSE_SIGN_PASSWORD: ${{ secrets.MUSE_SIGN_PASSWORD }}
         run: |
-          if (-not $env:MUSE_SIGN_PFX_BASE64) { throw "MUSE_SIGN_PFX_BASE64 secret is not set" }
-          if (-not $env:MUSE_SIGN_PASSWORD) { throw "MUSE_SIGN_PASSWORD secret is not set" }
-          $pfx = Join-Path $env:RUNNER_TEMP "muse-signing.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MUSE_SIGN_PFX_BASE64))
-          "MUSE_SIGN_PFX=$pfx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $pw = ConvertTo-SecureString $env:MUSE_SIGN_PASSWORD -AsPlainText -Force
-          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw
-          $cer = Join-Path $PWD "muse-signing-cert.cer"
-          Export-Certificate -Cert $cert -FilePath $cer | Out-Null
-          # Deliberately NO import into the Root / TrustedPublisher
-          # stores: that raises a consent dialog which hangs a
-          # non-interactive runner session (run #3, 2026-10-30).
-          # Nothing needs the chain to verify here — sign-exe.js and
-          # scripts\verify-signature.ps1 check the signer fingerprint
-          # against the pinned constant instead.
-          Write-Host "Signing cert ready: $($cert.Subject)"
+          if [ -z "$MUSE_SIGN_PFX_BASE64" ]; then echo "MUSE_SIGN_PFX_BASE64 secret is not set" >&2; exit 1; fi
+          if [ -z "$MUSE_SIGN_PASSWORD" ]; then echo "MUSE_SIGN_PASSWORD secret is not set" >&2; exit 1; fi
+          mkdir -p signing
+          echo "$MUSE_SIGN_PFX_BASE64" | base64 -d > signing/muse-signing.pfx
+          printf '%s' "$MUSE_SIGN_PASSWORD" > signing/pfx-password.txt
+          chmod 600 signing/muse-signing.pfx signing/pfx-password.txt
 
-      - name: Build portable (pack, stamp, sign, portable, verify, sign)
-        run: npm run release
-
-      - name: Build Setup installer
-        run: npm run dist:setup
-
-      - name: Sign Setup installer
-        run: npm run sign:setup
-
-      - name: Verify signer fingerprints (the updater's own test)
-        shell: pwsh
-        run: |
-          $setup = Get-ChildItem dist\Muse-Setup-*.exe | Select-Object -First 1
-          if (-not $setup) { throw "No Muse-Setup-*.exe in dist/" }
-          & scripts\verify-signature.ps1 -File "dist\win-unpacked\Muse Bridge.exe"
-          & scripts\verify-signature.ps1 -File dist\Muse-Portable.exe
-          & scripts\verify-signature.ps1 -File $setup.FullName
-
-      - name: Write SHA256SUMS.txt
-        shell: pwsh
-        run: |
-          $setup = Get-ChildItem dist\Muse-Setup-*.exe | Select-Object -First 1
-          $lines = @()
-          foreach ($f in @("dist\Muse-Portable.exe", $setup.FullName)) {
-            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
-            $lines += "$h  $(Split-Path $f -Leaf)"
-          }
-          $lines | Out-File -FilePath dist\SHA256SUMS.txt -Encoding ascii
-          $lines
+      - name: Build, sign, verify (scripts/build-release.sh)
+        run: bash scripts/build-release.sh
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: muse-desktop-${{ github.ref_name }}
+          name: muse-bridge-${{ github.ref_name }}
           path: |
-            dist/Muse-Portable.exe
-            dist/Muse-Setup-*.exe
-            dist/SHA256SUMS.txt
-            muse-signing-cert.cer
+            out/Muse-Bridge-Setup-*.exe
+            out/muse-bridge-service.exe
+            out/muse-bridge-companion.exe
+            out/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Publish release
@@ -130,8 +105,6 @@ jobs:
           name: Muse Bridge ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           files: |
-            dist/Muse-Portable.exe
-            dist/Muse-Setup-*.exe
-            dist/SHA256SUMS.txt
-            muse-signing-cert.cer
+            out/Muse-Bridge-Setup-*.exe
+            out/SHA256SUMS.txt
           fail_on_unmatched_files: true

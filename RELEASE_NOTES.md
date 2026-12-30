@@ -1,3 +1,42 @@
+# Muse Bridge 1.0.0
+
+**The Go rebuild: a slim native daemon replaces the Electron app.**
+
+Same bridge, same 16 tools, same token, same port (47631) — new
+body. Two small Go executables instead of an Electron app:
+
+- **A Windows service** (`muse-bridge-service.exe`) owns the
+  listener, file tools, and shell. It starts at boot, binds
+  loopback plus the Tailscale address when remote access is on,
+  and rebinds by itself when Tailscale moves.
+- **A session companion** (`muse-bridge-companion.exe`) owns
+  screen capture and the dedicated Chrome window, and carries
+  the tray icon: live status, a **last request received at**
+  line (so a dead tunnel and a dead daemon are distinguishable
+  at a glance), and menu items that open the config and the
+  audit log.
+
+- **Permissions are config-only now — no prompts.** Each
+  capability is allow or deny in a commented `config.toml`;
+  `chrome.eval` stays gated by an exact-script allowlist, now
+  in that config. The audit log still records every call. (The
+  old blanket always-allow for shell simply becomes "allow" in
+  the config.)
+- **One installer.** `Muse-Bridge-Setup-1.0.0.exe` removes the
+  Electron Bridge, installs both executables to
+  `C:\Program Files\Muse Bridge`, and pins the shared data
+  folder in the registry so service and companion read the same
+  files. Your token, audit log, settings, and Chrome profile
+  carry over in place — settings seed the new `config.toml` on
+  first start, and the profile's sign-ins are untouched.
+- **Self-update, same contract.** Signed releases only:
+  SHA-256 against `SHA256SUMS.txt`, then the signer fingerprint
+  must equal the pinned project certificate; the verified
+  installer launches through WMI, outside the service's process
+  tree. The update asset is `Muse-Bridge-Setup-<version>.exe`
+  — a new name, so 0.8.x and 1.0 updaters can never cross-pick
+  each other's releases.
+
 # Muse Bridge 0.8.3
 
 - **Installed-update installer launch fixed.** Updating an installed

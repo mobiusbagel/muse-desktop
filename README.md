@@ -20,12 +20,26 @@ copied, never moved, so the old folder stays as a fallback.)
 
 ## Getting it onto your PC
 
-Two artifacts, built by the release pipeline (see BUILD_NOTES.md):
+**1.0 (the Go rebuild — see REDESIGN.md):** one artifact,
+`Muse-Bridge-Setup-<version>.exe`, built by
+`scripts/build-release.sh` (see BUILD_NOTES.md). Run it elevated
+once. It removes the old Electron Bridge (its data folder —
+token, audit log, Chrome profile — is preserved in place),
+installs two executables to `C:\Program Files\Muse Bridge`
+(the `MuseBridge` Windows service and the per-user session
+companion), pins the shared data directory
+(`%APPDATA%\Muse Bridge`) in `HKLM\Software\Muse Bridge` so
+the service and the companion read the same files, registers the
+companion's logon Run entry, and starts the service. It is
+idempotent — re-running it is also how a manual update installs
+— and it logs every step to `%APPDATA%\Muse Bridge\install.log`.
+There is no portable build and no folder wizard in 1.0: the
+assistant folder carries over from the old app's settings (and is
+a `config.toml` value from then on).
 
-| Artifact | What it is |
-|---|---|
-| `Muse-Setup-<version>.exe` | Normal per-user installer. Asks where the Muse folder should live (see below); installs shortcuts named **Muse Bridge**. |
-| `Muse-Portable.exe` | Single file, no installation. Put it anywhere and double-click. The name is version-free — the Settings window shows the version. |
+_(0.8.x, for reference: two artifacts — the NSIS
+`Muse-Setup-<version>.exe` per-user installer and the single-file
+`Muse-Portable.exe`.)_
 
 **SmartScreen:** the build is signed with the project's own
 self-signed certificate (see **Code signing** below), but until that
@@ -46,11 +60,13 @@ own self-signed code-signing certificate:
   `0E:C7:DE:56:5D:F4:D6:70:32:07:47:5F:84:09:26:12:3D:03:BE:1B:8F:3D:38:C5:88:5F:22:D6:22:14:3B:DF`
 - **Signatures** carry an RFC 3161 timestamp from DigiCert, so they
   remain valid after the certificate itself expires.
-- **What is signed:** the app exe (`win-unpacked/Muse Bridge.exe`,
-  which is also the exe inside the portable), the portable `.exe`
-  itself, and the Setup exe. Signing is a pipeline stage
-  (`scripts/sign-exe.js`), after the resource stamp; see Development
-  below.
+- **What is signed:** in 1.0, the service exe, the companion exe,
+  and the installer exe (which embeds the first two, signed before
+  staging) — signed from the build machine with `osslsigncode`
+  (see `scripts/build-release.sh`), each verified against the
+  pinned fingerprint above by `tools/fpcheck` before the build
+  completes. In 0.8.x it was the app exe, the portable, and the
+  Setup exe, signed as a pipeline stage (`scripts/sign-exe.js`).
 
 **A self-signed signature is only meaningful once the PC trusts it.**
 Out of the box, Windows shows the same “unrecognized app” prompt as
@@ -140,27 +156,34 @@ screen tools refuse. Every attempt is logged to
 
 ## Updates
 
-The app updates itself from **GitHub Releases** of the public repo
-(`mobiusbagel/muse-desktop`):
+**1.0:** the **service** updates itself from **GitHub Releases**
+of the public repo (`mobiusbagel/muse-desktop`) — there are no
+prompts anywhere in 1.0, updates included:
 
-- **Check:** once shortly after launch (gated by the **Check for
-  updates automatically** setting, default on), from the tray, or
-  from Settings' **Check now**.
-- **Download:** a strictly-newer release's `Muse-Portable.exe`
-  (installed runs: `Muse-Setup-<version>.exe` — artifact names are
-  unchanged by the 0.8.0 rename, so older builds update into it)
-  and `SHA256SUMS.txt` are fetched into
+- **Check:** once a minute after the service starts, then daily.
+  An update exists only for a non-draft, non-prerelease release
+  tagged `v<semver>` strictly newer than the running version and
+  carrying both assets below.
+- **Download:** the release's `Muse-Bridge-Setup-<version>.exe`
+  (the same installer as a first install — a different asset name
+  from 0.8.x's `Muse-Setup-*.exe`, so the two generations can
+  never cross-pick) and `SHA256SUMS.txt`, fetched into
   `%APPDATA%\Muse Bridge\updates\`.
-- **Verify (fail-closed, both required):** the exe's SHA-256 must
-  match its line in `SHA256SUMS.txt`, **and** the Authenticode
-  signer fingerprint must equal the pinned certificate above. Any
-  failure deletes the download, writes an audit-log line, and
-  offers nothing.
-- **Apply:** portable runs self-swap via a WMI-launched script
-  (survives the app exiting), keeping one previous generation that
-  Settings can restore; installed runs launch the verified
-  installer, which updates in place. **Later** keeps the verified
-  file; the offer returns on the next launch's check.
+- **Verify (fail-closed, both required):** the installer's
+  SHA-256 must match its line in `SHA256SUMS.txt`, **and** its
+  Authenticode signer fingerprint must equal the pinned
+  certificate above. Any failure deletes the download, writes an
+  audit-log line, and applies nothing.
+- **Apply:** the service launches the verified installer through
+  WMI (parented outside its own process tree), then stops
+  itself; the installer swaps the exes and starts the service
+  again. Every step is audit-logged (`update-available`,
+  `update-verified`, `update-launched`, …) and the installer
+  appends its own record to `install.log`.
+
+_(0.8.x updated the Electron app the same fail-closed way, with a
+tray/Settings prompt before applying and a one-generation
+rollback for portable runs.)_
 
 ## Permissions policy
 

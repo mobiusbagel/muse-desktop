@@ -1,6 +1,7 @@
 node_modules/
 dist/
+out/
 signing/
-*.pfx
-pfx-password.txt
-*token*.txt
+legacy-electron/
+cmd/installer/payload/*.exe
+tools/__pycache__/
