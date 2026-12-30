@@ -4093,3 +4093,58 @@ on Yeti, skipping 1.0.1 entirely.
   live verification of all 16 methods once the tunnel allows,
   tray last-request line, WMI launches from a real service
   context, a live update cycle, SmartScreen behavior).
+
+## 1.0.2 — the v1.0.2 release (2026-12-29)
+
+**Published.** Kris approved the publish after installing
+1.0.2 on Yeti (health verified locally: version 1.0.2, live,
+storage ok — and that install was itself a re-run over the
+live 1.0.0 install, so the 1.0.1 fix is proven against the
+real SCM).
+
+- **Source push:** main advanced from `d9c5817…` (v1.0.0) to
+  **`57fba18827bce426bac095df8db70dc2f779ec42`** via the Git
+  Data API (`tools/gh_api.py`; same route as v1.0.0). The tree
+  (89 blobs) carries the 1.0.1 installer fix and the 1.0.2
+  companion fix above — 12 files changed, 3 added
+  (`cmd/companion/log.go`, `cmd/installer/serviceconfig.go`,
+  `cmd/installer/serviceconfig_test.go`), the rest carried
+  unchanged, LICENSE carried over. Scrub battery clean, same
+  as v1.0.0: no `signing/`, no `.exe`, no pfx/password or
+  token material anywhere in the set — verified again by
+  reading the pushed tree back.
+- **Tag:** `v1.0.2` created via `POST /git/refs` with the
+  full commit SHA, pointing at `57fba18…`.
+- **Release:** **Muse Bridge v1.0.2**, non-draft,
+  non-prerelease, published 2026-12-30T02:45:05Z —
+  https://github.com/mobiusbagel/muse-desktop/releases/tag/v1.0.2
+  — notes summarize the 1.0.1 installer re-run fix and the
+  1.0.2 windowless companion (1.0.1 was never published;
+  1.0.2 supersedes it; 1.0.0 installs upgrade directly).
+- **Assets:** not attached at publish time — uploading needs
+  uploads.github.com, outside the PAT helper's scope (same
+  as v1.0.0). The release is left ready for
+  `Muse-Bridge-Setup-1.0.2.exe` (22,616,816 bytes) and
+  `SHA256SUMS.txt` (276 bytes) from `out/`, attached via the
+  release page. Fail-closed meanwhile, as with v1.0.0: the
+  updater requires both assets and offers nothing without
+  them.
+- **CI, exercised and failed the same way as v1.0.0:** the
+  tag push fired the Release workflow (run 52665328467);
+  the version guard passed and the **Test step failed**, so
+  Publish never ran and the release above is exactly as the
+  API created it. Root cause, reproduced locally on the
+  exact pushed file set: on a fresh checkout,
+  `cmd/installer/payload.go`'s `//go:embed payload/*.exe`
+  matches nothing — the payload exes are git-ignored and the
+  placeholder files the payload.go comment describes were
+  never committed — so `go vet ./...` fails to compile that
+  package in CI while the suite passes on the build VM,
+  where the staged exes exist. Fixing that (committing
+  placeholder payload files the build script overwrites) is
+  a known, separate piece of work; the local
+  `scripts/build-release.sh` pipeline remains the release
+  route until then.
+- This section postdates the push and the release by
+  minutes; it lands in a follow-up commit, as the v1.0.0
+  milestone-4 section did.
