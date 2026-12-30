@@ -7,7 +7,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -23,9 +22,13 @@ func main() {
 	dataDir := config.DataDir()
 	profileDir := filepath.Join(dataDir, "chrome-profile")
 	if err := os.MkdirAll(profileDir, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "[companion] could not create profile dir: %v\n", err)
+		// Fatal, and (GUI subsystem since 1.0.2) there is no
+		// console to print it to: the log file is the only
+		// place this can land.
+		logLine(dataDir, "could not create profile dir %s: %v", profileDir, err)
 		os.Exit(1)
 	}
+	logLine(dataDir, "companion starting, version %s", bridge.Version)
 
 	chrome := companionapp.NewChromeControl(companionapp.ChromeDeps{
 		ProfileDir:       profileDir,
@@ -45,7 +48,7 @@ func main() {
 	// Self-healing logon registration: the entry is verified (and
 	// repaired if it points at a moved exe) on every start — the
 	// 0.8.x lesson was that Run entries do not repoint themselves.
-	ensureAutostart()
+	ensureAutostart(dataDir)
 
 	state := &connState{}
 	go serveLoop(dispatcher.Handle, state)

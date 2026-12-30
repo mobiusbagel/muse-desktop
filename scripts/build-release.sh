@@ -37,7 +37,11 @@ GOFLAGS="-trimpath"
 mkdir -p out
 echo "-- building service + companion"
 go build $GOFLAGS -ldflags "-s -w" -o out/muse-bridge-service.exe ./cmd/service
-go build $GOFLAGS -ldflags "-s -w" -o out/muse-bridge-companion.exe ./cmd/companion
+# The companion is tray-only and must never allocate a console:
+# link it with the Windows GUI subsystem (-H windowsgui). The
+# service (SCM session 0) and the installer (a console tool whose
+# output the user reads) keep the default console subsystem.
+go build $GOFLAGS -ldflags "-s -w -H windowsgui" -o out/muse-bridge-companion.exe ./cmd/companion
 
 PFX="signing/muse-signing.pfx"
 PASS="$(cat signing/pfx-password.txt)"

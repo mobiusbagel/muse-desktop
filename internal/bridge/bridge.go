@@ -34,7 +34,7 @@ const Port = 47631
 const maxBodyBytes = 10 * 1024 * 1024
 
 // Version is the bridge version reported by /health.
-const Version = "1.0.0"
+const Version = "1.0.2"
 
 // Deps wires the transport to the app.
 type Deps struct {

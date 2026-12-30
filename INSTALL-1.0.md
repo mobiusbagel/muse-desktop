@@ -1,38 +1,41 @@
-# Installing Muse Bridge 1.0.0 on Yeti (by hand)
+# Installing Muse Bridge 1.0.2 on Yeti (by hand)
 
 One file, one elevated run. The installer does the whole
 migration: it removes the old Electron Bridge (0.8.3), keeps its
 data folder exactly where it is, and installs the Go rebuild —
 a Windows service plus a per-user session companion.
 
+**1.0.2 supersedes the 1.0.1 and 1.0.0 installers.** It carries
+1.0.1's installer re-run fix and additionally fixes the
+companion opening a blank console window (1.0.2 links it with
+the Windows GUI subsystem — see BUILD_NOTES.md, "1.0.2").
+Install 1.0.2 directly over whatever 1.0.x is present. Do
+**not** re-run the 1.0.0 installer: it had a defect that made
+every re-run fail at service registration and leave the
+service stopped (root cause and fix: BUILD_NOTES.md, "1.0.1").
+The 1.0.2 installer is safe to re-run over a running or
+stopped 1.0.x install.
+
 ## 1. Get the installer
 
-Download **`Muse-Bridge-Setup-1.0.0.exe`** from the v1.0.0
-release:
-
-- https://github.com/mobiusbagel/muse-desktop/releases/tag/v1.0.0
-
-(The repo is tooling/release hosting only; the app stays
-personal, as always.) The release also carries `SHA256SUMS.txt`.
-The Setup file's SHA-256 must be:
+**`Muse-Bridge-Setup-1.0.2.exe`** — there is no GitHub release
+for 1.0.2 yet; get the file directly from Vega (it lives in the
+project's `out/` folder on her VM). The Setup file's SHA-256
+must be:
 
 ```
-3422aceb1b45e97dddc24eb760244a666d9df979a0b9cdbdd8f6477451cbf581  Muse-Bridge-Setup-1.0.0.exe
+56421e143fa1158b0e2bf8bd39333732aaf238d4347b624501ac8c241b0825d5  Muse-Bridge-Setup-1.0.2.exe
 ```
 
 Optional check in PowerShell before running it:
 
 ```powershell
-Get-FileHash .\Muse-Bridge-Setup-1.0.0.exe -Algorithm SHA256
+Get-FileHash .\Muse-Bridge-Setup-1.0.2.exe -Algorithm SHA256
 ```
-
-If the release page has no files attached yet, ask Vega for the
-file directly — it lives in the project's `out/` folder on her
-VM, byte-identical to the one the release will carry.
 
 ## 2. Run it elevated
 
-Right-click `Muse-Bridge-Setup-1.0.0.exe` → **Run as
+Right-click `Muse-Bridge-Setup-1.0.2.exe` → **Run as
 administrator**, and approve the UAC prompt. Elevation is
 required (it registers a Windows service and writes an HKLM
 registry pin); a non-elevated run refuses with a clear message
@@ -70,8 +73,12 @@ for this binary, click **More info → Run anyway**.
 
 Every step is logged to `%APPDATA%\Muse Bridge\install.log`;
 the installer prints that path when it finishes. Re-running
-the installer is safe — it is fully idempotent, and a re-run is
-also how a manual update would install.
+the 1.0.2 installer is safe — it is fully idempotent (the
+re-run fix landed in 1.0.1 and is carried unchanged; the
+1.0.0 installer's re-run was not — see the note at the top),
+and a re-run is also how a manual update installs.
+If a run ever fails, the log records the failing step and the
+error itself, including at the service-registration step.
 
 On first start, the service seeds `config.toml` in the data
 folder from the old app's `settings.json` (assistant folder —
@@ -86,11 +93,15 @@ existing `config.toml` is never overwritten.
 - The **Muse Bridge tray icon** is present; its status shows
   the service up, and a "last request received at" line (it
   starts empty and moves the first time a request lands).
+  The companion opens **no window** — no console, no Terminal;
+  tray only (fixed in 1.0.2). Its startup diagnostics go to
+  `%APPDATA%\Muse Bridge\companion.log`, which gains a
+  "companion starting" line on each launch.
 - In a browser on Yeti, **http://127.0.0.1:47631/health**
   returns exactly:
 
   ```json
-  {"app":"Muse Bridge","version":"1.0.0","bridge":"live","storage":"ok"}
+  {"app":"Muse Bridge","version":"1.0.2","bridge":"live","storage":"ok"}
   ```
 
 - `%APPDATA%\Muse Bridge` still holds your token file, audit
@@ -103,7 +114,7 @@ Run once the Tailscale tunnel between Vega and Yeti allows —
 this is Vega's checklist, executed from her side, with the two
 on-Yeti glances marked:
 
-- [ ] `GET /health` over the tailnet answers 1.0.0 (not just
+- [ ] `GET /health` over the tailnet answers 1.0.2 (not just
       loopback).
 - [ ] All **16 RPC methods** answer with the existing token:
       `fs.list`, `fs.read`, `fs.write`, `shell.run`,
@@ -130,8 +141,9 @@ on-Yeti glances marked:
 - [ ] The audit log continues in the same file (pre-1.0 lines
       still present above the new ones).
 - [ ] The service's first self-update check (~1 minute after
-      start, then daily) is a no-op against v1.0.0 — no update
-      offered, nothing launched.
+      start, then daily) is a no-op — the newest published
+      release is v1.0.0, which is older than the running 1.0.2,
+      so nothing is offered or launched.
 - [ ] Tailscale listener: with remote access on, the service
       binds Yeti's tailnet address on port 47631 as well as
       loopback, and rebinds by itself if Tailscale restarts.

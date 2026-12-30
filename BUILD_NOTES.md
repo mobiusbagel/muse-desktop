@@ -3759,3 +3759,337 @@ token adoption → `/health`).
 Kris installs on Yeti by hand (tunnel still down at design
 time); live-verify all 16 methods, the tray diagnostics, and
 the migration once the tunnel allows.
+
+---
+
+## 1.0.0 — Muse Bridge rebuild, milestone 4: the v1.0.0 release (2026-12-29)
+
+Build-order step 5, release half. The live-verify half stays
+open until the installer runs on Yeti (the tunnel is still
+down; Yeti was not touched).
+
+**Published.**
+
+- **Source push:** main advanced from the 0.8.3 commit
+  (`a36bb40…`) to **`d9c58173cf1032031f21b0577ad132e7fe507690`**
+  via the Git Data API (`tools/gh_api.py`; no local git repo —
+  same route as every prior release). The new tree (106
+  entries) is the Go project: `cmd/`, `internal/`, `go.mod` /
+  `go.sum`, `scripts/build-release.sh`, `tools/`, plus
+  `README.md`, `REDESIGN.md`, `BUILD_NOTES.md`,
+  `RELEASE_NOTES.md`, a new `INSTALL-1.0.md`, and the LICENSE
+  blob carried over unchanged. The Electron sources left main
+  (they live on in history at v0.8.3 and locally under
+  `legacy-electron/`, now git-ignored). The installer's staged
+  payload exes are git-ignored too — no binaries in the tree.
+- **Hygiene, matching prior practice:** before the push, the
+  exact file set was scrubbed — the `.pfx` password string,
+  `hsurr:` surrogates, private-key markers, and PAT prefixes
+  appear **nowhere** in it. `signing/` was never tracked in
+  this repo and is not in the new tree (verified by reading
+  the pushed tree back: no `signing/`, no `.exe`).
+  `BUILD_NOTES.md` and `REDESIGN.md` are tracked for the first
+  time — the Go milestones live in them, so the repo now
+  documents itself. (This section postdates the push by
+  minutes; it lands in the next one.)
+- **Tag:** `v1.0.0` created via `POST /git/refs` with the full
+  commit SHA, pointing at `d9c5817…`.
+- **Release:** **Muse Bridge v1.0.0**, non-draft,
+  non-prerelease —
+  https://github.com/mobiusbagel/muse-desktop/releases/tag/v1.0.0
+  — body is the 1.0.0 section of `RELEASE_NOTES.md`.
+
+**Blocked: the two release assets.** The release currently
+carries **no assets**. Uploading `Muse-Bridge-Setup-1.0.0.exe`
+and `SHA256SUMS.txt` requires POSTing to
+`uploads.github.com`, and the project's GitHub credential is
+scoped to `api.github.com` only (the custom connector's rule,
+and the established lesson from the 0.8.x era: release-asset
+uploads go through the GitHub web UI). No other credential
+path was improvised. **Exact remaining step:** on the release
+page above → **Edit release** → drag in
+`out/Muse-Bridge-Setup-1.0.0.exe` and `out/SHA256SUMS.txt`
+from the project on Vega's VM (or rebuild them with
+`scripts/build-release.sh`) → **Update release**. Until then
+the release is notes-only: the 1.0 updater's contract requires
+both assets and rejects the release without them
+(missing-asset = no offer), and 0.8.3's updater looks for the
+old `Muse-Setup-*.exe` names, so nothing can cross-pick —
+the gap is fail-closed. `INSTALL-1.0.md` tells Kris to ask
+Vega for the file directly if the release page has none yet.
+
+**CI updated.** `.github/workflows/release.yml` is now the Go
+pipeline: on a `v*` tag (or manual dispatch) it runs on
+`ubuntu-latest` — setup-go from `go.mod`, osslsigncode from
+apt, a tag-vs-`bridge.Version` guard, `go vet` + `go test`,
+the signing cert materialized from the same two repo secrets
+into the script's file contract (`signing/muse-signing.pfx` +
+`signing/pfx-password.txt`, git-ignored, runner-only), then
+`scripts/build-release.sh` (build → sign → fingerprint-verify
+→ installer → sums), run artifacts from `out/`, and on tags a
+published release with exactly the two contract assets. The
+Electron pipeline (npm, electron-builder, signtool, NSIS) is
+gone from the workflow. The workflow itself has not been
+exercised yet — its first real run is the next tag; the
+1.0.0 artifacts it would reproduce were built and verified
+locally by the same script (milestone 3).
+
+**Install path.** `INSTALL-1.0.md` (project root, and in the
+pushed tree) has Kris's exact by-hand steps: download + the
+Setup SHA-256 to check (`3422aceb…f581`), run elevated,
+SmartScreen "More info → Run anyway" if it appears (the cert
+is the same one Yeti already trusts), what the installer does,
+what success looks like (service Running/Automatic, tray icon,
+`http://127.0.0.1:47631/health` →
+`{"app":"Muse Bridge","version":"1.0.0","bridge":"live","storage":"ok"}`),
+and the full step-5 live-verification checklist (all 16
+methods, tray last-request line moving, Chrome profile
+sign-ins intact, seeded config, audit continuity, updater
+no-op) to run once the tunnel allows.
+
+**Still open (step 5, live half).** Kris installs on Yeti;
+then the INSTALL-1.0.md §5 checklist runs end to end. Also
+open from milestone 3: the installer's first real-Windows run
+(elevation gate, NSIS re-spawn timing, HKEY_USERS writes, WMI
+launches) and SmartScreen's actual behavior for this binary.
+
+---
+
+## 1.0.1 — Muse Bridge rebuild: installer re-run fix (2026-12-29)
+
+A bug-fix release on 1.0.0, from the first real install on Yeti.
+The first run of `Muse-Bridge-Setup-1.0.0.exe` completed
+perfectly (see INSTALL-1.0.md), but Kris closed the installer and
+relaunched it — and every re-run stopped the running service,
+reinstalled both exes, wrote the HKLM pin, and then died
+silently, leaving the service stopped. Three re-runs in the
+install log all end at the same line: `wrote HKLM\...`. The
+service was recovered by starting it manually; the health page
+answered `{"app":"Muse Bridge","version":"1.0.0","bridge":"live","storage":"ok"}`.
+
+**Root cause (code-level).** `cmd/installer/ops_windows.go`,
+`InstallOrUpdateService` (1.0.0): the `mgr.Config` was built
+inline with only `DisplayName`, `Description`, and `StartType`
+set, leaving `ServiceType` at Go's zero value **0**, and the
+exists branch then set `cfg.BinaryPathName = exePath` (raw,
+unquoted) and called `s.UpdateConfig(cfg)`. The two branches
+treat that zero differently:
+
+- `mgr.CreateService` repairs it: `if c.ServiceType == 0 {
+  c.ServiceType = windows.SERVICE_WIN32_OWN_PROCESS }` — so a
+  first install (create branch) worked.
+- `mgr.UpdateConfig` passes `c.ServiceType` **verbatim** to
+  `ChangeServiceConfig` as `dwServiceType`, which accepts only a
+  real service type or `SERVICE_NO_CHANGE` (0xFFFFFFFF). **0 is
+  neither**, so every re-run failed with
+  `ERROR_INVALID_PARAMETER` (87) at the registration step.
+
+Why the log showed nothing: `Installer.Run` returned the error
+without writing it to `install.log` (only the pre-SCM steps log),
+and `main()` printed it to stderr — invisible once a
+double-clicked console window closed on exit. The failure
+*looked* like a silent crash/hang; it was a fast, deterministic
+error return on exactly the exists branch. The service was left
+stopped because the re-run had already stopped it and
+`StartService` was never reached.
+
+**Secondary defects found in the same pass and fixed:**
+
+- **Unquoted binary path on update.** `CreateService` quotes the
+  exe path it is handed (`syscall.EscapeArg`); `UpdateConfig`
+  passes `BinaryPathName` through verbatim. The install dir
+  contains spaces (`C:\Program Files\Muse Bridge\...`), so a
+  successful 1.0.0-style update would have stored an unquoted
+  path the SCM can misparse at service start. The update path
+  now stores the quoted form.
+- **Stop-wait race.** `ServiceState()` collapsed every
+  non-Running state to `running=false`, so `waitServiceStopped`
+  accepted **StopPending** as stopped and the exe swap could
+  race a still-exiting service process. `ServiceState` now
+  reports the full state (`serviceRunState`), and the wait holds
+  until the state is actually **Stopped** (or the service is
+  gone).
+
+**The fix.**
+
+- New `cmd/installer/serviceconfig.go` (platform-neutral):
+  `serviceConfigFor(exePath)` builds the complete service
+  configuration — `ServiceType=SERVICE_WIN32_OWN_PROCESS`,
+  `StartType=SERVICE_AUTO_START`, `ErrorControl=SERVICE_ERROR_NORMAL`,
+  quoted `BinaryPathName`, display name, description — and
+  `ops_windows.go` translates it to `mgr.Config` for **both**
+  the create and update branches, so they can never drift again.
+- `StartService` tolerates `ERROR_SERVICE_ALREADY_RUNNING` (the
+  /health poll remains the real success check).
+- **Diagnosability:** the SCM step is now bracketed in
+  `install.log` ("registering service … (create or update)…" →
+  "service … registered"), "starting service…" precedes the
+  start, and failures of the service-state read, stop,
+  registration, start, and health steps are written to the log
+  *before* being returned. `Logger.Line` now `Sync()`s the log
+  file after every line, so the last line written always
+  survives a kill.
+
+**Tests.** `go test ./...` — **98 top-level tests pass, 0 fail**
+(8 packages), `go vet` clean on linux/amd64 and windows/amd64,
+`gofmt` clean, `-race` clean on installer/config/updater. New
+coverage in `cmd/installer`:
+
+- `TestServiceConfigForUpdatePath` — the regression test for the
+  root cause: asserts the update-path config carries a real
+  `SERVICE_WIN32_OWN_PROCESS` (not 0, not SERVICE_NO_CHANGE),
+  automatic start, error-normal, and the quoted binary path.
+- `TestQuoteServiceBinaryPath` — quoting, incl. idempotence.
+- `TestInstallIdempotentSecondRun` — strengthened: asserts the
+  re-run's SCM call sequence (1 stop, 2 registers, 2 starts
+  across two runs) and two "install complete" log lines.
+- `TestInstallRerunOverStoppedService` — the exact wreckage
+  1.0.0 left on Yeti (service exists, stopped): no stop
+  attempted, ends running with a complete log.
+- `TestInstallWaitsThroughStopPending` — scripted
+  StopPending→StopPending→Stopped drain must be fully consumed
+  before the run proceeds (the old logic would have returned
+  after the first StopPending).
+
+**Artifacts** (`out/`, from `scripts/build-release.sh` — built,
+signed with the project cert + DigiCert RFC 3161 timestamp,
+fingerprint-verified against the updater's pin
+`0E:C7:DE:56:…:3B:DF` by `tools/fpcheck`; embedded payloads
+byte-identical to the standalone exes; `sha256sum -c` passes):
+
+| Artifact | Size | SHA-256 |
+|---|---|---|
+| `Muse-Bridge-Setup-1.0.1.exe` | 22,615,280 bytes | `e11d331df43913cb5798976a0dc09a6e7c788f046704e3ea60b9ff99f7058c1c` |
+| `muse-bridge-service.exe` | 8,209,648 bytes | `5d1f6d4ba279564a1162fcdf1206d9b068921163f3c7b48055f621a7036ee8fa` |
+| `muse-bridge-companion.exe` | 7,639,792 bytes | `66eb875403262934984e16376dd6e352aa83ae6c53dab4078506900d1db0b0dc` |
+| `SHA256SUMS.txt` | 276 bytes | lines for the three files above |
+
+The stale `Muse-Bridge-Setup-1.0.0.exe` was removed from `out/`
+(it remains available from the published v1.0.0 release).
+**Not published**: no push, no tag, no GitHub release for 1.0.1 —
+local artifacts only, per the brief. Token/audit preservation
+behavior is unchanged (installer code paths untouched).
+
+**Not verified (needs real Windows / Yeti).**
+
+- The fixed re-run on a real machine: 1.0.1 installer over the
+  live 1.0.0 install on Yeti — the exists branch against the
+  real SCM is the one path no VM test can execute. This is also
+  the natural recovery for Yeti's current state: run the 1.0.1
+  installer (never re-run the 1.0.0 one), and it should end with
+  the service running, health answering 1.0.1, companion
+  launched, and a complete install.log.
+- Everything still open from the 1.0.0 sections (step-5 live
+  verification of all 16 methods once the tunnel allows, tray
+  last-request line, WMI launches from a real service context,
+  a live update cycle, SmartScreen behavior).
+
+## 1.0.2 — Muse Bridge rebuild: companion console-window fix (2026-12-29)
+
+A packaging-fix release on 1.0.1 (which was never published;
+1.0.2 supersedes it and carries its installer re-run fix
+unchanged). From the first live run on Yeti: launching
+`muse-bridge-companion.exe` opened a **blank Windows Terminal
+window** — title bar showing the companion's own path — that
+stayed open for the life of the process. The companion is
+designed to be tray-only and invisible.
+
+**Root cause.** The companion exe was linked with Go's default
+**console subsystem**. Read-back on the shipped 1.0.1 artifacts
+(GNU `objdump -x`, before the fix): companion, service, and
+installer all report `Subsystem 00000003 (Windows CUI)`. A
+console-subsystem process launched in an interactive session
+gets a console window allocated to it — hence the blank
+Terminal. The service exe has the same subsystem but never
+shows a window: the SCM runs it in session 0, which has no
+interactive desktop.
+
+**The fix.** `scripts/build-release.sh` now links the
+companion — and only the companion — with
+`-ldflags "-s -w -H windowsgui"`. The service keeps the console
+subsystem (irrelevant under the SCM) and the installer keeps
+it deliberately: it is a console tool whose output the user
+reads. `-H windowsgui` changes console allocation only; the
+tray icon, named-pipe server, and chrome/screen handling are
+untouched code paths.
+
+**No-console fallout audit.** With no console, anything the
+companion wrote to stdout/stderr would silently vanish. The
+audit of `cmd/companion` + `internal/companionapp` found no
+runtime stdout use at all (the one `fmt.Println` is in
+`tray_other.go`, a `!windows` dev stub). Three stderr
+diagnostics existed, none of them user-facing UI, all of them
+worth keeping somewhere:
+
+- `main.go`: the fatal "could not create profile dir" error
+  followed by `os.Exit(1)` — previously the companion's only
+  early-failure signal, and with a console gone it would have
+  left no trace anywhere.
+- `autostart_windows.go`: three autostart-repair warnings.
+
+All four now go through a new `logLine` helper
+(`cmd/companion/log.go`) that appends timestamped lines to
+**`companion.log`** in the data dir, next to the audit log;
+a "companion starting, version …" line is logged on every
+start. If the log file itself cannot be opened, the line
+falls back to stderr (discarded by a GUI build, still useful
+in console dev builds). One stderr write remains in the
+companion's dependency graph: `internal/config`'s
+config-parse warning. It is shared code — the service emits
+it too, into session 0's void — and rerouting shared config
+logging was left out of this packaging fix; noted here as the
+known trade-off. Chrome spawning is unaffected: the companion
+already spawned Chrome with nil stdio (output to nowhere),
+and a GUI-subsystem parent changes nothing about the child.
+
+**PE subsystem verification** (GNU `objdump -x` + `file` on
+the final signed 1.0.2 artifacts):
+
+| Exe | Subsystem read-back |
+|---|---|
+| `muse-bridge-companion.exe` | `00000002 (Windows GUI)` — `file`: "PE32+ executable (GUI)" |
+| `muse-bridge-service.exe` | `00000003 (Windows CUI)` — unchanged |
+| `Muse-Bridge-Setup-1.0.2.exe` | `00000003 (Windows CUI)` — unchanged |
+
+The installer's embedded payloads are byte-identical to the
+standalone signed exes (`cmp` clean), so the GUI-subsystem
+companion is exactly what an install lays down.
+
+**Tests.** `go test ./...` — **98 top-level tests pass,
+0 fail** (same suite as 1.0.1; no tests added — the changed
+code is `package main` glue with no test files, as before),
+`go vet` clean on linux/amd64 and windows/amd64, `gofmt`
+clean.
+
+**Artifacts** (`out/`, from `scripts/build-release.sh` —
+built, signed with the project cert + DigiCert RFC 3161
+timestamp, fingerprint-verified against the updater's pin
+`0E:C7:DE:56:…:3B:DF` by `tools/fpcheck`; `sha256sum -c`
+passes):
+
+| Artifact | Size | SHA-256 |
+|---|---|---|
+| `Muse-Bridge-Setup-1.0.2.exe` | 22,616,816 bytes | `56421e143fa1158b0e2bf8bd39333732aaf238d4347b624501ac8c241b0825d5` |
+| `muse-bridge-service.exe` | 8,209,648 bytes | `c6c620a48372648a3ef6b585dd7525a073862c560a7169380d47aa5cecbfc19d` |
+| `muse-bridge-companion.exe` | 7,641,328 bytes | `3d644316c87bee16bc97c481b3a86217c8a694e265e5883fa2f509e85b013577` |
+| `SHA256SUMS.txt` | 276 bytes | lines for the three files above |
+
+The stale `Muse-Bridge-Setup-1.0.1.exe` was removed from
+`out/` (1.0.1 was never published; nothing is lost).
+**Not published**: no push, no tag, no GitHub release for
+1.0.2 — local artifacts only, per the brief. The intended
+install path is 1.0.2 directly over the live 1.0.0 install
+on Yeti, skipping 1.0.1 entirely.
+
+**Not verified (needs real Windows / Yeti).**
+
+- The visible fix itself: companion starts with **no** console
+  or Terminal window, tray icon present, and a "companion
+  starting" line appears in `companion.log`.
+- The 1.0.1 installer fix against the real SCM, now exercised
+  via the 1.0.2 installer over Yeti's live 1.0.0 install (the
+  exists branch is still the one path no VM test can execute).
+- Everything still open from the 1.0.0/1.0.1 sections (step-5
+  live verification of all 16 methods once the tunnel allows,
+  tray last-request line, WMI launches from a real service
+  context, a live update cycle, SmartScreen behavior).

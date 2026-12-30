@@ -157,22 +157,44 @@ func (windowsOps) LaunchViaWMI(commandLine string) error {
 	return updater.LaunchViaWMI(commandLine)
 }
 
-func (windowsOps) ServiceState() (bool, bool, error) {
+func (windowsOps) ServiceState() (bool, serviceRunState, error) {
 	m, err := mgr.Connect()
 	if err != nil {
-		return false, false, err
+		return false, serviceStateUnknown, err
 	}
 	defer m.Disconnect()
 	s, err := m.OpenService(serviceName)
 	if err != nil {
-		return false, false, nil // not installed
+		return false, serviceStateUnknown, nil // not installed
 	}
 	defer s.Close()
 	st, err := s.Query()
 	if err != nil {
-		return true, false, err
+		return true, serviceStateUnknown, err
 	}
-	return true, st.State == svc.Running, nil
+	return true, runStateFromSvc(st.State), nil
+}
+
+// runStateFromSvc maps the SCM's state onto the installer's
+// platform-neutral view.
+func runStateFromSvc(state svc.State) serviceRunState {
+	switch state {
+	case svc.Stopped:
+		return serviceStateStopped
+	case svc.StartPending:
+		return serviceStateStartPending
+	case svc.StopPending:
+		return serviceStateStopPending
+	case svc.Running:
+		return serviceStateRunning
+	case svc.ContinuePending:
+		return serviceStateContinuePending
+	case svc.PausePending:
+		return serviceStatePausePending
+	case svc.Paused:
+		return serviceStatePaused
+	}
+	return serviceStateUnknown
 }
 
 func (windowsOps) StopService() error {
@@ -196,14 +218,23 @@ func (windowsOps) InstallOrUpdateService(exePath string) error {
 		return err
 	}
 	defer m.Disconnect()
+	// One config builder for both branches (serviceconfig.go):
+	// the create and update paths must apply identical values.
+	// 1.0.0 built this inline with ServiceType left at 0, which
+	// CreateService repaired silently but UpdateConfig passed
+	// verbatim to ChangeServiceConfig — an invalid dwServiceType
+	// that failed every re-run with ERROR_INVALID_PARAMETER.
+	sc := serviceConfigFor(exePath)
 	cfg := mgr.Config{
-		DisplayName: serviceDisplayName,
-		Description: serviceDescription,
-		StartType:   mgr.StartAutomatic,
+		ServiceType:    sc.ServiceType,
+		StartType:      sc.StartType,
+		ErrorControl:   sc.ErrorControl,
+		BinaryPathName: sc.BinaryPathName,
+		DisplayName:    sc.DisplayName,
+		Description:    sc.Description,
 	}
 	if s, err := m.OpenService(serviceName); err == nil {
 		defer s.Close()
-		cfg.BinaryPathName = exePath
 		return s.UpdateConfig(cfg)
 	}
 	s, err := m.CreateService(serviceName, exePath, cfg)
@@ -224,7 +255,16 @@ func (windowsOps) StartService() error {
 		return err
 	}
 	defer s.Close()
-	return s.Start()
+	if err := s.Start(); err != nil {
+		// Already running is the state the installer wants
+		// anyway (e.g. the SCM restarted it first): not a
+		// failure. The /health poll in Run() is the real check.
+		if errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func (windowsOps) WritePointers(dataDir, installDir, version string) error {

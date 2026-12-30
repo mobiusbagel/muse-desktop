@@ -16,7 +16,12 @@ type fakeOps struct {
 	processes           []ProcInfo
 	killed              []int
 	svcExists           bool
-	svcRunning          bool
+	svcState            serviceRunState
+	stopRequested       bool
+	stateQueue          []serviceRunState // states ServiceState reports, in order, once a stop was requested
+	stopCalls           int
+	registerCalls       int
+	startCalls          int
 	svcPath             string
 	pointers            map[string]string
 	runValues           map[string]string
@@ -49,14 +54,36 @@ func (f *fakeOps) LaunchViaWMI(cmd string) error {
 	f.wmiLaunches = append(f.wmiLaunches, cmd)
 	return nil
 }
-func (f *fakeOps) ServiceState() (bool, bool, error) { return f.svcExists, f.svcRunning, nil }
-func (f *fakeOps) StopService() error                { f.svcRunning = false; return nil }
+func (f *fakeOps) ServiceState() (bool, serviceRunState, error) {
+	if f.stopRequested && len(f.stateQueue) > 0 {
+		f.svcState = f.stateQueue[0]
+		f.stateQueue = f.stateQueue[1:]
+	}
+	return f.svcExists, f.svcState, nil
+}
+func (f *fakeOps) StopService() error {
+	f.stopCalls++
+	f.stopRequested = true
+	if len(f.stateQueue) == 0 {
+		f.svcState = serviceStateStopped
+	} else {
+		// A scripted drain (stateQueue) plays out through
+		// ServiceState; until then the service is mid-stop.
+		f.svcState = serviceStateStopPending
+	}
+	return nil
+}
 func (f *fakeOps) InstallOrUpdateService(p string) error {
+	f.registerCalls++
 	f.svcExists = true
 	f.svcPath = p
 	return nil
 }
-func (f *fakeOps) StartService() error { f.svcRunning = true; return nil }
+func (f *fakeOps) StartService() error {
+	f.startCalls++
+	f.svcState = serviceStateRunning
+	return nil
+}
 func (f *fakeOps) WritePointers(dataDir, installDir, version string) error {
 	f.pointers = map[string]string{"data": dataDir, "install": installDir, "version": version}
 	return nil
@@ -171,7 +198,7 @@ func (fx *fixture) installer() *Installer {
 			Service:   fakePayload(serviceExeName, 'S'),
 			Companion: fakePayload(companionExeName, 'C'),
 		},
-		Version:     "1.0.0",
+		Version:     "1.0.1",
 		InstallDir:  fx.installDir,
 		Quiet:       true,
 		PinReader:   func() string { return "" },
@@ -234,11 +261,11 @@ func TestInstallEndToEnd(t *testing.T) {
 			t.Errorf("installed %s has wrong content", name)
 		}
 	}
-	if fx.ops.pointers["data"] != fx.dataDir || fx.ops.pointers["install"] != fx.installDir || fx.ops.pointers["version"] != "1.0.0" {
+	if fx.ops.pointers["data"] != fx.dataDir || fx.ops.pointers["install"] != fx.installDir || fx.ops.pointers["version"] != "1.0.1" {
 		t.Errorf("pointers = %v", fx.ops.pointers)
 	}
-	if !fx.ops.svcExists || !fx.ops.svcRunning || fx.ops.svcPath != filepath.Join(fx.installDir, serviceExeName) {
-		t.Errorf("service state: exists=%v running=%v path=%q", fx.ops.svcExists, fx.ops.svcRunning, fx.ops.svcPath)
+	if !fx.ops.svcExists || fx.ops.svcState != serviceStateRunning || fx.ops.svcPath != filepath.Join(fx.installDir, serviceExeName) {
+		t.Errorf("service state: exists=%v state=%v path=%q", fx.ops.svcExists, fx.ops.svcState, fx.ops.svcPath)
 	}
 	// Companion launched via WMI in the user's session.
 	if len(fx.ops.wmiLaunches) != 1 || !strings.Contains(fx.ops.wmiLaunches[0], companionExeName) {
@@ -246,7 +273,7 @@ func TestInstallEndToEnd(t *testing.T) {
 	}
 	// The log tells the story.
 	logText, _ := os.ReadFile(logPath)
-	for _, want := range []string{"preserved untouched", "install complete", "seed"} {
+	for _, want := range []string{"preserved untouched", "install complete", "seed", "create or update", "service is up"} {
 		if !strings.Contains(string(logText), want) {
 			t.Errorf("install log missing %q:\n%s", want, logText)
 		}
@@ -270,8 +297,76 @@ func TestInstallIdempotentSecondRun(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(fx.dataDir, "bridge-token.txt")); string(got) != fx.tokenText {
 		t.Errorf("token changed on re-run")
 	}
-	if !fx.ops.svcRunning {
-		t.Errorf("service not running after re-run")
+	if fx.ops.svcState != serviceStateRunning {
+		t.Errorf("service not running after re-run (state=%v)", fx.ops.svcState)
+	}
+	// The re-run exercised the exists branch end to end: it
+	// stopped the running service, re-registered, and started
+	// it again — the exact path that died in 1.0.0.
+	if fx.ops.stopCalls != 1 || fx.ops.registerCalls != 2 || fx.ops.startCalls != 2 {
+		t.Errorf("re-run SCM calls: stop=%d register=%d start=%d, want 1/2/2",
+			fx.ops.stopCalls, fx.ops.registerCalls, fx.ops.startCalls)
+	}
+	logText, _ := os.ReadFile(filepath.Join(fx.dataDir, "install.log"))
+	if n := strings.Count(string(logText), "install complete"); n != 2 {
+		t.Errorf("install log has %d completion lines, want 2 (one per run):\n%s", n, logText)
+	}
+}
+
+// TestInstallRerunOverStoppedService covers the state Kris's PC
+// was actually left in by the 1.0.0 bug: the service exists but
+// is stopped. A 1.0.1 run must not try to stop it again, and
+// must still end with it registered, running, and the log
+// complete.
+func TestInstallRerunOverStoppedService(t *testing.T) {
+	fx := newFixture(t)
+	if _, err := fx.installer().Run(); err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	// Simulate the wreckage: service present, stopped.
+	fx.ops.svcState = serviceStateStopped
+	fx.ops.stopCalls, fx.ops.startCalls = 0, 0
+	fx.ops.processes = nil
+	second := fx.installer()
+	second.PinReader = func() string { return fx.dataDir }
+	if _, err := second.Run(); err != nil {
+		t.Fatalf("re-run over stopped service: %v", err)
+	}
+	if fx.ops.stopCalls != 0 {
+		t.Errorf("stop was requested for an already-stopped service")
+	}
+	if fx.ops.svcState != serviceStateRunning {
+		t.Errorf("service not running after re-run (state=%v)", fx.ops.svcState)
+	}
+	logText, _ := os.ReadFile(filepath.Join(fx.dataDir, "install.log"))
+	if n := strings.Count(string(logText), "install complete"); n != 2 {
+		t.Errorf("install log has %d completion lines, want 2:\n%s", n, logText)
+	}
+}
+
+// TestInstallWaitsThroughStopPending pins the 1.0.0 secondary
+// defect: the stop wait accepted any non-Running state, so a
+// service still draining through StopPending counted as stopped
+// and the exe swap raced it. The wait must hold until the state
+// is Stopped — proven by the scripted state queue being fully
+// drained before the run proceeds.
+func TestInstallWaitsThroughStopPending(t *testing.T) {
+	fx := newFixture(t)
+	if _, err := fx.installer().Run(); err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	fx.ops.stateQueue = []serviceRunState{serviceStateStopPending, serviceStateStopPending, serviceStateStopped}
+	fx.ops.processes = nil
+	second := fx.installer()
+	second.PinReader = func() string { return fx.dataDir }
+	if _, err := second.Run(); err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	if len(fx.ops.stateQueue) != 0 {
+		t.Errorf("stop wait returned before Stopped: %d scripted states unconsumed", len(fx.ops.stateQueue))
+	}
+	if fx.ops.svcState != serviceStateRunning {
+		t.Errorf("service not running after re-run (state=%v)", fx.ops.svcState)
 	}
 }
 

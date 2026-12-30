@@ -66,6 +66,44 @@ type ProfileInfo struct {
 	HasDataDir bool // <profile>\AppData\Roaming\Muse Bridge exists
 }
 
+// serviceRunState is the installer's platform-neutral view of a
+// Windows service state (svc.State on Windows). The distinction
+// between Stopped and the pending states matters: 1.0.0 only
+// asked "running?", so a service still in StopPending counted as
+// stopped and the exe swap raced the still-exiting process.
+type serviceRunState int
+
+const (
+	serviceStateUnknown serviceRunState = iota
+	serviceStateStopped
+	serviceStateStartPending
+	serviceStateStopPending
+	serviceStateRunning
+	serviceStateContinuePending
+	serviceStatePausePending
+	serviceStatePaused
+)
+
+func (s serviceRunState) String() string {
+	switch s {
+	case serviceStateStopped:
+		return "stopped"
+	case serviceStateStartPending:
+		return "start-pending"
+	case serviceStateStopPending:
+		return "stop-pending"
+	case serviceStateRunning:
+		return "running"
+	case serviceStateContinuePending:
+		return "continue-pending"
+	case serviceStatePausePending:
+		return "pause-pending"
+	case serviceStatePaused:
+		return "paused"
+	}
+	return "unknown"
+}
+
 // Ops abstracts every Windows-specific effect the installer
 // needs, so the orchestration is testable off Windows with a
 // fake. The real implementation is ops_windows.go.
@@ -84,7 +122,7 @@ type Ops interface {
 	// LaunchViaWMI starts a command line parented outside the
 	// installer's process tree.
 	LaunchViaWMI(commandLine string) error
-	ServiceState() (exists bool, running bool, err error)
+	ServiceState() (exists bool, state serviceRunState, err error)
 	StopService() error
 	InstallOrUpdateService(exePath string) error
 	StartService() error
@@ -142,6 +180,14 @@ func (l *Logger) Line(format string, args ...any) {
 	stamp := time.Now().Format("2006-01-02 15:04:05")
 	if l.w != nil {
 		fmt.Fprintf(l.w, "%s  %s\n", stamp, msg)
+		// Flush every line to disk: if a future run stalls or is
+		// killed mid-step, the log must show exactly how far it
+		// got (1.0.0's re-run failure was diagnosable only by the
+		// line it stopped after — keep that property, and make
+		// sure the last line written always survives).
+		if s, ok := l.w.(interface{ Sync() error }); ok {
+			_ = s.Sync()
+		}
 	}
 	if !l.quiet {
 		fmt.Println(msg)
@@ -401,18 +447,22 @@ func (in *Installer) Run() (string, error) {
 		return normPath(p.ImagePath) == normPath(companionPath)
 	}, "previous companion")
 
-	exists, running, err := ops.ServiceState()
+	exists, state, err := ops.ServiceState()
 	if err != nil {
+		log.Line("ERROR: reading service state failed: %v", err)
 		return logPath, fmt.Errorf("reading service state: %w", err)
 	}
-	if exists && running {
-		log.Line("stopping the running MuseBridge service")
+	if exists && state != serviceStateStopped {
+		log.Line("stopping the MuseBridge service (state: %s)", state)
 		if err := ops.StopService(); err != nil {
+			log.Line("ERROR: stopping the service failed: %v", err)
 			return logPath, fmt.Errorf("stopping service: %w", err)
 		}
 		if !in.waitServiceStopped(30 * time.Second) {
+			log.Line("ERROR: the service did not reach stopped within 30s — refusing to swap a locked exe")
 			return logPath, errors.New("service did not stop within 30s — refusing to swap a locked exe")
 		}
+		log.Line("service stopped")
 	}
 
 	// Remove the old Electron Bridge.
@@ -438,15 +488,25 @@ func (in *Installer) Run() (string, error) {
 	log.Line("wrote HKLM\\%s: DataDir, InstallDir, Version=%s", config.RegistryKeyPath, version)
 
 	servicePath := filepath.Join(installDir, serviceExeName)
+	// The SCM step is bracketed in the log, and its failures are
+	// logged before being returned: in 1.0.0 a failure here left
+	// the log ending at the "wrote HKLM" line with no trace of
+	// what the SCM actually said, and a double-clicked installer's
+	// console (where stderr went) vanished with the process.
+	log.Line("registering service %s with the service control manager (create or update)…", serviceName)
 	if err := ops.InstallOrUpdateService(servicePath); err != nil {
+		log.Line("ERROR: service registration failed: %v", err)
 		return logPath, fmt.Errorf("registering service: %w", err)
 	}
 	log.Line("service %s registered (auto-start) → %s", serviceName, servicePath)
 
+	log.Line("starting service %s…", serviceName)
 	if err := ops.StartService(); err != nil {
+		log.Line("ERROR: service start failed: %v", err)
 		return logPath, fmt.Errorf("starting service: %w", err)
 	}
 	if !in.healthOK(20 * time.Second) {
+		log.Line("ERROR: service started but /health did not answer on 127.0.0.1:47631 within 20s")
 		return logPath, errors.New("service started but /health did not answer on 127.0.0.1:47631 within 20s")
 	}
 	log.Line("service is up: /health answers on 127.0.0.1:47631")
@@ -511,11 +571,14 @@ func (in *Installer) killMatching(match func(ProcInfo) bool, label string) {
 	}
 }
 
+// waitServiceStopped polls until the service reports Stopped
+// (or no longer exists). A pending state — StopPending above
+// all — is NOT stopped: the old process may still hold the exe.
 func (in *Installer) waitServiceStopped(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
-		_, running, err := in.Ops.ServiceState()
-		if err == nil && !running {
+		exists, state, err := in.Ops.ServiceState()
+		if err == nil && (!exists || state == serviceStateStopped) {
 			return true
 		}
 		if time.Now().After(deadline) {

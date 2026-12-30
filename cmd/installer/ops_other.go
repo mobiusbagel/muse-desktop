@@ -13,14 +13,16 @@ type stubOps struct{}
 
 func realOps() Ops { return stubOps{} }
 
-func (stubOps) IsElevated() (bool, error)                       { return false, errNotWindows }
-func (stubOps) SelfProfile() (string, bool, error)              { return "", false, errNotWindows }
-func (stubOps) Profiles() ([]ProfileInfo, error)                { return nil, errNotWindows }
-func (stubOps) Processes() ([]ProcInfo, error)                  { return nil, errNotWindows }
-func (stubOps) KillProcess(int) error                           { return errNotWindows }
-func (stubOps) RunAndWait(string, ...string) error              { return errNotWindows }
-func (stubOps) LaunchViaWMI(string) error                       { return errNotWindows }
-func (stubOps) ServiceState() (bool, bool, error)               { return false, false, errNotWindows }
+func (stubOps) IsElevated() (bool, error)          { return false, errNotWindows }
+func (stubOps) SelfProfile() (string, bool, error) { return "", false, errNotWindows }
+func (stubOps) Profiles() ([]ProfileInfo, error)   { return nil, errNotWindows }
+func (stubOps) Processes() ([]ProcInfo, error)     { return nil, errNotWindows }
+func (stubOps) KillProcess(int) error              { return errNotWindows }
+func (stubOps) RunAndWait(string, ...string) error { return errNotWindows }
+func (stubOps) LaunchViaWMI(string) error          { return errNotWindows }
+func (stubOps) ServiceState() (bool, serviceRunState, error) {
+	return false, serviceStateUnknown, errNotWindows
+}
 func (stubOps) StopService() error                              { return errNotWindows }
 func (stubOps) InstallOrUpdateService(string) error             { return errNotWindows }
 func (stubOps) StartService() error                             { return errNotWindows }

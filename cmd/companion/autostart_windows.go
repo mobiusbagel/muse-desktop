@@ -3,7 +3,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 
 	"golang.org/x/sys/windows/registry"
@@ -21,16 +20,16 @@ const (
 	runValueName = "Muse Bridge Companion"
 )
 
-func ensureAutostart() {
+func ensureAutostart(dataDir string) {
 	exe, err := os.Executable()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[companion] autostart: no exe path: %v\n", err)
+		logLine(dataDir, "autostart: no exe path: %v", err)
 		return
 	}
 	want := `"` + exe + `"`
 	key, err := registry.OpenKey(registry.CURRENT_USER, runKeyPath, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[companion] autostart: open Run key: %v\n", err)
+		logLine(dataDir, "autostart: open Run key: %v", err)
 		return
 	}
 	defer key.Close()
@@ -39,6 +38,6 @@ func ensureAutostart() {
 		return // already correct — the common case, stay silent
 	}
 	if err := key.SetStringValue(runValueName, want); err != nil {
-		fmt.Fprintf(os.Stderr, "[companion] autostart: set Run value: %v\n", err)
+		logLine(dataDir, "autostart: set Run value: %v", err)
 	}
 }
